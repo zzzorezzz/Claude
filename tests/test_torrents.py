@@ -33,8 +33,9 @@ def wait_for(check, timeout=20):
 
 
 @unittest.skipUnless(lt, "libtorrent isn't installed")
-@unittest.skipIf(os.environ.get("CI") and sys.platform == "win32",
-                 "GitHub's Windows machines can't keep a local torrent connection up reliably (run on a PC, Mac and Linux)")
+@unittest.skipIf(os.environ.get("CI") and sys.platform in ("win32", "darwin"),
+                 "GitHub's Windows and Mac machines can't keep a local torrent connection up reliably "
+                 "(run on a PC, a Mac and Linux)")
 class TorrentTest(test_server.ServerBase):
     def setUp(self):
         patch = mock.patch.object(torrents.Torrents, "SETTINGS", LOCAL)
