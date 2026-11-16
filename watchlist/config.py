@@ -99,6 +99,9 @@ DEFAULT_SETTINGS = {
     "phone_port": 8765,
     "phone_keep_awake": True,
     "phone_quality": "1080",
+    # Your own sites, when none is chosen for a title: "fastest" (whichever finds the episode first
+    # plays) or "mine" (the first in your list, waited for while it's still looking).
+    "site_order": "fastest",
     # Changes made once to settings saved by older versions (see Settings.__init__).
     "migrated": [],
 }
@@ -118,6 +121,7 @@ TEXT_KEYS = ("tmdb_api_key", "mal_client_id", "vlc_path", "browser_path", "custo
 BOOL_KEYS = ("queue_next_episodes", "skip_intro", "sounds", "setup_prompt", "adblock", "ask_guide",
              "phone_access", "phone_keep_awake")
 PHONE_QUALITIES = ("original", "1080", "720", "480")
+SITE_ORDERS = ("fastest", "mine")
 MODES = ("full", "simple")
 
 
@@ -316,6 +320,10 @@ class Settings:
                 if not 1024 <= port <= 65535:
                     raise ValueError("the port must be between 1024 and 65535")
                 data["phone_port"] = port
+            if "site_order" in patch:
+                if patch["site_order"] not in SITE_ORDERS:
+                    raise ValueError("the order of your sites must be fastest or mine")
+                data["site_order"] = patch["site_order"]
             if "phone_quality" in patch:
                 if patch["phone_quality"] not in PHONE_QUALITIES:
                     raise ValueError("phone quality must be original, 1080, 720 or 480")

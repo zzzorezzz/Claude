@@ -571,11 +571,46 @@ def wanted_of(item, season=None):
         if m:
             part = int(m.group(1))
             break
+    year = item.get("year")
     if item.get("source") == "tmdb" and item.get("format") == "series":
         want = season or 1
+        if item.get("type") == "anime":
+            # (an anime site lists each season as a title of its own, of that season's year)
+            year = season_year(item, want)
     else:
         want = own or 1
-    return {"names": names[:10], "season": want, "kind": kind, "year": item.get("year"), "part": part}
+    return {"names": names[:10], "season": want, "kind": kind, "year": year, "part": part}
+
+
+def season_year(item, season):
+    """The year a season of a show came out: TMDB's, else the show's for its first season (None
+    when it isn't known)."""
+    got = next((s.get("year") for s in item.get("seasons") or [] if s.get("number") == season), None)
+    if got:
+        return int(got)
+    return item.get("year") if (season or 1) == 1 else None
+
+
+# MyAnimeList's and AniList's numbers for a title, as pages show them (a link to it, its data).
+_MAL_ID = re.compile(r"myanimelist\.net/anime/(\d{1,7})|[\"']?(?:mal_?id|idMal|malId)[\"']?\s*[:=]\s*[\"']?(\d{1,7})", re.I)
+_ANILIST_ID = re.compile(r"anilist\.co/anime/(\d{1,7})|[\"']?(?:anilist_?id|anilistId)[\"']?\s*[:=]\s*[\"']?(\d{1,7})", re.I)
+
+
+def page_ids(text):
+    """{"mal": {...}, "anilist": {...}}: the MyAnimeList / AniList numbers a page names."""
+    text = str(text or "")
+    return {"mal": {a or b for a, b in _MAL_ID.findall(text)}, "anilist": {a or b for a, b in _ANILIST_ID.findall(text)}}
+
+
+def page_year(text):
+    """The year a title's page says it came out ("Aired: Jan 2026", "Premiered Winter 2026",
+    "13 Episodes 2025"), else None."""
+    plain = re.sub(r"<(script|style)\b.*?</\1>", " ", str(text or ""), flags=re.S | re.I)
+    plain = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(plain)))
+    m = (re.search(r"\b(?:aired|premiered|released?|release date|first air(?:ed| date)|date aired|start(?:ed)?)\W{0,12}"
+                   r"(?:[a-z]{3,9}\.?\s+(?:\d{1,2},?\s+)?)?((?:19|20)\d\d)\b", plain, re.I)
+         or re.search(r"\b\d+\s+episodes?\s+((?:19|20)\d\d)\b", plain, re.I))
+    return int(m.group(1)) if m else None
 
 
 def name_variants(names, limit=8):
@@ -750,6 +785,11 @@ def candidates(page, search_page):
         worded = [n for n in e["names"] if len(re.findall(r"[^\W\d_]", n)) >= 3]
         name = max(worded or ([" ".join(w.capitalize() for w in slug.split())] if slug.strip() else []) or e["names"] or names,
                    key=lambda n: (len(re.findall(r"[^\W\d_]", n)), len(n)))
+        # (shown without a card's "Loading... Play" in front - not "Play It Cool, Guys")
+        bare = re.sub(r"^(?:\s*(?:loading\.*|play|watch(?:\s+now)?)(?:\s+|$))+", "", name, flags=re.I).strip()
+        if bare and (any(n.lower().startswith("loading") for n in [name, *e["names"]])
+                     or (slug.strip() and library.norm(bare) == library.norm(slug))):    # (its address says so: Miruro's)
+            name = bare
         out.append({"url": e["url"], "name": name, "names": names, "year": years[0] if years else None})
     return out
 
@@ -1015,6 +1055,41 @@ def tmdb_id(item):
     """("tv" / "movie", TMDB's id) of a title from TMDB, else (None, None)."""
     m = re.fullmatch(r"(tv|movie)/(\d+)", str(item.get("source_id") or "")) if item.get("source") == "tmdb" else None
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def episode_in(url):
+    """The episode number an episode page's address says ("?ep=3", "/ep-3", "/episode-3",
+    "?episode=3"), else None."""
+    parts = urllib.parse.urlsplit(str(url or "").split(CLICK_MARK)[0])
+    q = dict(urllib.parse.parse_qsl(parts.query))
+    for k in ("ep", "episode", "e"):
+        if str(q.get(k) or "").isdigit():
+            return int(q[k])
+    m = re.search(r"(?:^|[/_-])(?:ep|episode)[-_]?(\d{1,4})(?:[/?#._-]|$)", parts.path, re.I)
+    return int(m.group(1)) if m else None
+
+
+def _numbered(url, n, to):
+    """`url` with the episode number `n` it carries ("?ep=3", "/ep-3", "/episode-3") replaced by `to`."""
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if any(k in ("ep", "episode", "e") and v == str(n) for k, v in query):
+        query = [(k, to if k in ("ep", "episode", "e") and v == str(n) else v) for k, v in query]
+        return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query, safe="{}")))
+    path = re.sub(rf"((?:^|[/_-])(?:ep|episode)[-_]?){n}(?=[/?#._-]|$)", lambda m: m.group(1) + to, parts.path, count=1, flags=re.I)
+    if path == parts.path:
+        path = re.sub(rf"(/){n}(/?)$", lambda m: m.group(1) + to + m.group(2), parts.path)
+    return urllib.parse.urlunsplit(parts._replace(path=path))
+
+
+def went_elsewhere(asked, where):
+    """The episode the page an episode was asked of went to instead, by its own address ("?ep=3"
+    asked, "?ep=5" now); None when it didn't or can't be told. (What its list marks as playing
+    isn't enough: on a site whose ?ep= is an id - HiAnime's "?ep=2142" - its list marks "3".)"""
+    if not asked or not where:
+        return None
+    now = episode_in(where.get("href"))
+    return now if now and now != asked else None
 
 
 def other_episode(url, item, season, episode):
@@ -2369,16 +2444,17 @@ class Scraper:
             if _play_session(pin):
                 got["id"] = _play_session(pin)
             entries[key] = got
-            self._remember(item["id"], site, entries=entries, episodes={}, videos={})
+            self._remember(item["id"], site, entries=entries, episodes={}, videos={}, patterns={})
             return got, mem.get("others") or []
         got = entries.get(key)
-        if got and (got.get("pinned") or time.time() - got.get("at", 0) < ENTRY_DAYS * 86400):
+        if got and (got.get("pinned") or got.get("confirmed") or time.time() - got.get("at", 0) < ENTRY_DAYS * 86400):
             others = mem.get("others") or []
             twins = [c for c in others if c["url"] != got["url"] and c.get("score", 0) >= got.get("score", 0) - 3
                      and _same_but_year(c["name"], got["name"])]
             if twins and not got.get("pinned") and not got.get("alike") and item.get("format") == "series":
                 # (chosen before results named alike were told apart by their episodes: once more)
-                pick = self._by_episodes([got, *twins], item) or got
+                pick = (self._by_year([got, *twins], dict(item, year=wanted_of(item, season)["year"]))
+                        or self._by_episodes([got, *twins], item, season) or got)
                 if pick["url"] != got["url"]:
                     got = {"url": pick["url"], "name": pick["name"], "score": pick.get("score", 0), "at": time.time()}
                     entries[key] = dict(got, alike=True)
@@ -2411,7 +2487,8 @@ class Scraper:
                 self._note(f"Nothing clear in the search: trying {guess} (the title's TMDB id)")
             else:
                 self._note(f"Nothing clear in the search ({guess} is another title's page)")
-        others = [{"url": c["url"], "name": c["name"], "score": c["score"]} for c in ranked[:8]]
+        others = [{"url": c["url"], "name": c["name"], "score": c["score"], **({"year": c["year"]} if c.get("year") else {})}
+                  for c in ranked[:8]]
         by_id = bool(ranked and tid and _has_id(ranked[0]["url"], tid))
         if ranked and 40 <= ranked[0]["score"] < MATCH_TO_PLAY and not by_id:
             # Only a little like it (another name for it - or another show): you pick, the closest
@@ -2422,6 +2499,13 @@ class Scraper:
             self._remember(item["id"], site, others=others)
             raise ScrapeError(f"{site['name']} has nothing that looks like {item['title']}"
                               + (f" (closest: {ranked[0]['name']})" if ranked else ""), choices=others)
+        ranked, by_id = self._by_ids(item, ranked, by_id)
+        if not ranked:
+            self._remember(item["id"], site, others=others)
+            raise ScrapeError(f"{site['name']} has nothing that's {item['title']} (its pages are other titles')", choices=others)
+        if ranked[0]["score"] < MATCH_TO_PLAY and not by_id:
+            self._remember(item["id"], site, others=others)
+            raise ScrapeError(f"is one of these on {site['name']} {item['title']}?", choices=others)
         best = ranked[0]
         near = 6 if best["score"] >= 80 else 10
         rival = next((c for c in ranked[1:5] if c["score"] >= best["score"] - near and not _alike(c, best)
@@ -2433,7 +2517,12 @@ class Scraper:
         twins = [c for c in ranked[1:4] if c["score"] >= best["score"] - 3 and _alike(c, best)]
         if twins and not by_id:
             alike = [best, *twins]
-            pick = self._by_episodes(alike, item) if item.get("format") == "series" else self._by_year(alike, item)
+            year = wanted_of(item, season)["year"]
+            if year:
+                self._page_years(alike)
+            pick = self._by_year(alike, dict(item, year=year))      # (no year known for the season: none guessed)
+            if not pick and item.get("format") == "series":
+                pick = self._by_episodes(alike, item, season)
             if not pick:
                 # (named the same - a remake, a show's two seasons - and nothing tells them apart)
                 self._remember(item["id"], site, others=others)
@@ -2452,32 +2541,96 @@ class Scraper:
         self._remember(item["id"], site, entries=entries, others=others, episodes={})
         return got, others
 
-    def _by_episodes(self, alike, item):
+    def _page_years(self, results):
+        """The year each result's page says, for those that don't say it beside them or in their name."""
+        todo = [c for c in results if not c.get("year") and not re.search(r"\b(19[2-9]\d|20[0-4]\d)\b", c["name"])]
+        if not todo:
+            return
+        from . import webtools
+
+        def year(c):
+            try:
+                return page_year(self._episodes_once(c["url"])[3])
+            except ScrapeError:
+                return None
+        with concurrent.futures.ThreadPoolExecutor(min(3, len(todo))) as pool:
+            for c, y in zip(todo, pool.map(webtools.carried(year), todo)):
+                if y:
+                    c["year"] = y
+
+    def _by_ids(self, item, ranked, by_id):
+        """Results whose pages say which title they are - MyAnimeList's number (Miruro, and the
+        many sites that link it) - when the title is from MyAnimeList and the best isn't clear
+        (not 90%+, or another as good): the one that is it chosen, those that are another title
+        left out. Each page read also says its year, for results that don't. (ranked, by_id)"""
+        mal = str(item.get("source_id") or "") if item.get("source") == "mal" else ""
+        if by_id or not ranked or not mal.isdigit():
+            return ranked, by_id
+        best = ranked[0]["score"]
+        close = [c for c in ranked[:5] if c["score"] >= max(40, best - 25)]
+        if best >= 90 and len([c for c in close if c["score"] >= best - 12]) < 2:
+            return ranked, by_id
+
+        def facts(c):
+            try:
+                _, _, _, text = self._episodes_once(c["url"])
+            except ScrapeError:
+                return None
+            return page_ids(text), page_year(text)
+        from . import webtools
+        with concurrent.futures.ThreadPoolExecutor(min(3, len(close))) as pool:
+            read = dict(zip((c["url"] for c in close), pool.map(webtools.carried(facts), close)))
+        same, other = [], set()
+        for c in close:
+            got = read.get(c["url"])
+            if not got:
+                continue
+            ids, year = got
+            if year and not c.get("year"):
+                c["year"] = year
+            if mal in ids["mal"] and len(ids["mal"]) <= 2:
+                same.append(c)
+            elif len(ids["mal"]) == 1:
+                other.add(c["url"])                  # (its page is another title's)
+        if len(same) == 1:
+            pick = dict(same[0], score=max(same[0]["score"], 95))
+            self._note(f"{pick['name']}'s page names the title's MyAnimeList number ({mal}): it's that one")
+            return [pick] + [c for c in ranked if c["url"] != pick["url"] and c["url"] not in other], True
+        if other:
+            self._note("Left out (their pages name other titles' MyAnimeList numbers): "
+                       + ", ".join(c["name"] for c in ranked if c["url"] in other))
+        return [c for c in ranked if c["url"] not in other], by_id
+
+    def _by_episodes(self, alike, item, season=None):
         """Of results named alike (a show's first season and its second, a remake), the one whose
-        episode list fits the title's number of episodes, else the one of its year; None when
-        neither tells them apart."""
-        total = sum(s.get("episodes") or 0 for s in item.get("seasons") or []) or int(item.get("episodes") or 0)
+        episode list fits the season's number of episodes (the title's, for one from
+        MyAnimeList); None when that doesn't tell them apart."""
+        if item.get("source") == "tmdb" and season:
+            total = next((s.get("episodes") or 0 for s in item.get("seasons") or [] if s.get("number") == season), 0)
+        else:
+            total = sum(s.get("episodes") or 0 for s in item.get("seasons") or []) or int(item.get("episodes") or 0)
         counts = []
         for c in alike:
             try:
-                eps = self._episodes(c["url"])[0] if total else {}
+                eps = self._episodes_once(c["url"])[0] if total else {}
             except ScrapeError:
                 eps = {}
             counts.append(len({n for _, n in eps}))
         if not total or not any(counts):
-            return self._by_year(alike, item)
+            return None
         off = [abs(n - total) if n else 10 ** 6 for n in counts]
         pick = min(range(len(alike)), key=lambda i: (off[i], i))
         self._note("Results named alike: " + ", ".join(f"{c['name']} ({n} episodes)" for c, n in zip(alike, counts))
-                   + f" - {alike[pick]['name']} fits the title's {total}")
-        if len({counts[i] for i in range(len(alike)) if off[i] == off[pick]}) > 1:
-            return None                     # (as near as each other: 12 and 16 for 14)
+                   + f" - {alike[pick]['name']} fits the season's {total}")
+        if sum(1 for o in off if o == off[pick]) > 1:
+            return None                     # (as near as each other - both 13, or 12 and 16 for 14: you're asked)
         return alike[pick]
 
     @staticmethod
     def _by_year(alike, item):
-        """Of results named alike, the one of the title's year (a remake's, or the original's): the
-        only one whose year - said by the site, or in its name - isn't another; None when unclear."""
+        """Of results named alike, the one of the title's year (a remake's, the original's, a show's
+        second season - `item` carrying the season's year): the only one whose year - said by the
+        site, in its name or on its page - isn't another; None when unclear."""
         want = item.get("year")
         if not want:
             return None
@@ -2492,7 +2645,21 @@ class Scraper:
             return abs(int(c["year"]) - int(want)) <= 1 if str(c.get("year") or "").isdigit() else None
         # (only one not of another year: "X (2026)" isn't the 2026 one when "X" doesn't say its year)
         left = [c for c in alike if fits(c) is not False]
-        return left[0] if len(left) == 1 else None
+        if len(left) == 1:
+            return left[0]
+
+        def year_of(c):
+            named = re.findall(r"\b(19[2-9]\d|20[0-4]\d)\b", c["name"])
+            got = named[0] if named else str(c.get("year") or "")
+            return int(got) if got.isdigit() else None
+        # (each says its year - beside it, in its name or on its page: a show's seasons a year apart,
+        # "13 Episodes 2025" and "(2026)" - the one nearest the year wanted, when only one is)
+        years = [year_of(c) for c in left]
+        if left and None not in years:
+            off = [abs(y - int(want)) for y in years]
+            if off.count(min(off)) == 1 and min(off) <= 1:
+                return left[off.index(min(off))]
+        return None
 
     @staticmethod
     def _page_fits(url, wanted):
@@ -2520,6 +2687,17 @@ class Scraper:
                 mem = sites[site["id"]] = {"link": site["url"]}      # a new link: start afresh
             mem.update(patch, name=site["name"])
         self._save()
+
+    def _episodes_once(self, url):
+        """_episodes, read once a few minutes (a result's page looked at for its MyAnimeList number,
+        its year and its episodes in one search)."""
+        memo = self.__dict__.setdefault("_page_memo", {})
+        got = memo.get(url)
+        if got and time.time() - got[0] < 300:
+            return got[1]
+        out = self._episodes(url)
+        memo[url] = (time.time(), out)
+        return out
 
     def _episodes(self, entry_url, fresh=False):
         """{(season, episode): url} on a title's page (following its Watch link if needed)."""
@@ -2625,7 +2803,7 @@ class Scraper:
         if item.get("seasons") and season and season > 1:
             absolute = sum(s.get("episodes") or 0 for s in item["seasons"] if 0 < s["number"] < season) + episode
         url, eps, final = self._episode_on(site, item, entry, tv_season, season, episode, absolute)
-        if not url and not entry.get("pinned"):
+        if not url and not entry.get("pinned") and not entry.get("confirmed"):
             # (a result as good as it - the same name, another season or year - may be the one with it)
             floor = max(MATCH_TO_PLAY, (entry.get("score") or 0) - 8)
             for alt in others:
@@ -2674,10 +2852,28 @@ class Scraper:
                 if button:
                     url = f"{final.split('#')[0]}{CLICK_MARK}{urllib.parse.quote(button)}"
                     self._note(f"The episodes are buttons on the page: pressing \"{button}\" there")
+            pattern = ((self.remembered(item["id"], site) or {}).get("patterns") or {}).get(str(tv_season or ""))
+            if not url and pattern and entry.get("pinned"):
+                # (the address of an episode you found yourself, with this one's number)
+                n = episode + int(pattern.get("offset") or 0)
+                if n > 0:
+                    url = pattern["url"].replace("{n}", str(n))
+                    self._note(f"The way to its episodes you found: {url}")
             if not url and not eps and fallback and (episode == 1 or idx["itself"] or tv_season is not None):
                 # The title's page plays its episodes itself, chosen by ?ep= (Miruro, ani.pm),
                 # or by ?s= and ?e= (TV shows on a site keyed by TMDB's ids).
-                url = _with_se(final, season, episode) if tv_season is not None else _with_ep(final, episode)
+                # (?s= and ?e= only on a site whose addresses are TMDB's: a title of one season - an
+                # anime site's "Season 2" - takes its own episode's number; Miruro ignores anything else
+                # and plays the last one watched)
+                tid = tmdb_id(item)[1]
+                if tv_season is not None and tid and re.search(rf"(?<!\d){tid}(?!\d)", final):
+                    url = _with_se(final, season, episode)
+                else:
+                    # (the whole show's page - named as the show, no season, part or arc - counts on)
+                    whole = not _season_of_text(entry.get("name") or "") and not re.search(
+                        r"\b(?:arc|part|cour|season|saga|chapter|final)\b", entry.get("name") or "", re.I)
+                    n = absolute if tv_season is not None and absolute and whole and season > 1 else episode
+                    url = _with_ep(final, n)
                 watch = _tmdb_watch(entry["url"], item, season, episode)
                 if watch:
                     url = watch          # (a title page by TMDB id: its watch page by the same id)
@@ -2686,13 +2882,71 @@ class Scraper:
                 break                                   # (else read again: a new episode may be out)
         return url, eps, final
 
+    def title_check(self, item, site, season=None, mark=True, asked=False):
+        """The title a site's episodes come from, for you to check the first time it plays from
+        there: {"url", "name", "year", "choices"}; None when you chose it or said it's right (or,
+        with `mark`, were shown it already). `asked`: you asked for the choices (the wrong title)."""
+        mem = self.remembered(item["id"], site) or {}
+        key = str(season if item.get("source") == "tmdb" and item.get("format") == "series" else "")
+        got = (mem.get("entries") or {}).get(key)
+        if not got or (not asked and (got.get("pinned") or got.get("confirmed") or (mark and got.get("told")))):
+            return None
+        if mark:
+            entries = dict(mem.get("entries") or {})
+            entries[key] = dict(got, told=True)
+            self._remember(item["id"], site, entries=entries)
+        others = [c for c in mem.get("others") or [] if c.get("url")]
+        if not any(c["url"] == got["url"] for c in others):
+            others = [{"url": got["url"], "name": got.get("name") or got["url"], "score": got.get("score") or 0}] + others
+        year = next((c.get("year") for c in others if c["url"] == got["url"] and c.get("year")), None)
+        return {"url": got["url"], "name": got.get("name") or got["url"], "year": year, "choices": others[:8]}
+
+    def confirm_entry(self, item, site, season=None):
+        """You said the title found on a site is the right one: kept (like one you chose)."""
+        mem = self.remembered(item["id"], site) or {}
+        key = str(season if item.get("source") == "tmdb" and item.get("format") == "series" else "")
+        entries = dict(mem.get("entries") or {})
+        if key in entries:
+            entries[key] = dict(entries[key], confirmed=True)
+            self._remember(item["id"], site, entries=entries)
+
     def pin_entry(self, item, site, url):
         """The title on a site, chosen by you (its episodes are matched again)."""
         mem = self.remembered(item["id"], site) or {}
         name = next((c["name"] for c in mem.get("others") or [] if c["url"] == url), url)
         entries = {k: dict(v, url=url, name=name, pinned=True, at=time.time()) for k, v in (mem.get("entries") or {}).items()}
         entries = entries or {"": {"url": url, "name": name, "pinned": True, "at": time.time()}}
-        self._remember(item["id"], site, entries=entries, episodes={}, eplists={}, videos={})
+        self._remember(item["id"], site, entries=entries, episodes={}, eplists={}, videos={}, patterns={})
+
+    def learn_episode(self, item, site, season, episode, url):
+        """An episode's page you found yourself (Find it myself): the title on the site from then
+        on (its page lists the others), and its address the way to every other episode -
+        "/ep-3", "?ep=3", "/3" with the episode's number, counted as the site counts them
+        (one that numbers on through the seasons: 16 for the second season's third)."""
+        mem = self.remembered(item["id"], site) or {}
+        tv_season = season if item.get("source") == "tmdb" and item.get("format") == "series" else None
+        key = str(tv_season or "")
+        name = next((c["name"] for c in mem.get("others") or [] if c["url"] == url), item["title"])
+        entries = dict(mem.get("entries") or {})
+        entries[key] = {"url": url, "name": name, "pinned": True, "at": time.time()}
+        patterns = dict(mem.get("patterns") or {})
+        absolute = (sum(s.get("episodes") or 0 for s in item.get("seasons") or [] if 0 < s["number"] < season) + episode
+                    if tv_season and season > 1 else episode)
+        n = episode_in(url)
+        last = urllib.parse.urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+        if not n and last.isdigit():
+            n = int(last)                    # ("/anime/kzjpyxh5/3": the episode's number last)
+        if n in (episode, absolute):         # (not an id that's there: "/tv/1399", "?ep=2142")
+            patterns[key] = {"url": _numbered(url, n, "{n}"), "offset": n - episode}
+            base = patterns[key]["url"].split("{n}")[0]
+        else:
+            patterns.pop(key, None)
+            n, base = None, url
+        # (the title's other episode pages kept - yours given before too - another title's not)
+        episodes = {k: v for k, v in (mem.get("episodes") or {}).items() if v.startswith(base)}
+        self._remember(item["id"], site, entries=entries, patterns=patterns, episodes=episodes, eplists={}, videos={})
+        self._note(f"Kept {url} as {item['title']} on {site['name']}" + (f" (episode {episode} is its {n})" if n else ""))
+        self.set_episode(item, site, season, episode, url)
 
     def set_episode(self, item, site, season, episode, url):
         """An episode's page, given by you."""
@@ -3078,11 +3332,24 @@ class Scraper:
         from . import webtools
         want = getattr(self._here, "episode", None) or (None, None, None)
         taken = getattr(self._here, "taken", None) or ()
-        webtools.unwanted(lambda video, referer: video in taken or other_episode(referer, *want))
-        try:
-            caught = self.catch(target, click=click)
-        finally:
-            webtools.unwanted(None)
+        asked = episode_in(target)
+        for clean in (False, True):
+            webtools.unwanted(lambda video, referer: video in taken or other_episode(referer, *want))
+            webtools.clean_next(clean)
+            try:
+                caught = self.catch(target, click=click)
+            finally:
+                webtools.unwanted(None)
+                webtools.clean_next(False)
+            moved = went_elsewhere(asked, (caught or {}).get("where")) if caught and caught.get("url") else None
+            if not moved or clean:
+                break
+            # (a site that plays the episode it remembers you watching last - its "continue
+            # watching" - rather than the one asked for: once more without what it remembers)
+            self._note(f"  ...but the page went to episode {moved}, not {asked}: opening it again without what the site remembers")
+        if moved:
+            self._note(f"  ...it went to episode {moved} again: not this episode's video")
+            return None
         self._here.missed_servers = []
         if not caught or not caught.get("url"):
             # (nothing played - but the servers its page listed are worth a try each)

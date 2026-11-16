@@ -125,6 +125,15 @@ mp.register_script_message("servers", function()
     end
     mp.commandv("script-message", "watchlist-servers")
 end)
+-- The title on the site isn't this one (another season, a spin-off): the app's window shows
+-- the site's results to choose the right one from.
+mp.register_script_message("wrong-title", function()
+    if not from_site_now() then
+        mp.osd_message("Only for episodes from your own sites", 2)
+        return
+    end
+    mp.commandv("script-message", "watchlist-wrong-title")
+end)
 mp.register_script_message("other-site", function()
     if not from_site_now() then
         mp.osd_message("Another site: only for videos from your own sites", 2)

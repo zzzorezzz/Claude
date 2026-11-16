@@ -1,5 +1,17 @@
 # Notes: where we left off, and how the builds work
 
+## Round 1.4.1 (2026-11-17): the right season and episode, "Is this the right one?", site order
+
+Docs: `dist/1.4.1/`. Tests: `tests/test_round17.py` (+ `tests/test_online_race.py` now sets `site_order`).
+
+- **Episode address** (`Scraper._episode_on`): `?s=&e=` only when the page address carries the TMDB id; else `?ep=` with the season's own number, or the absolute number only for an entry that is the whole show (no season / part / arc in its name). (Miruro ignored `?s=2&e=3` and played its "continue watching" episode: S2E5.)
+- **Where the page went**: `webtools.WHERE_JS` (catch windows; top frame reports href + the list's marked episode via `WHERE`, `where_signal` -> `caught["where"]`). `_catch_stream`: `episode_in(target)` vs `went_elsewhere()` (by the page's own address only - HiAnime's `?ep=` is an id and its list marks the number); once more with `CLEAN_JS` (localStorage/sessionStorage cleared at document start; `webtools.clean_next()` thread-local, `opts["clean"]` on Windows), then refused.
+- **Which title**: `_by_ids` (MAL items: close results' pages read once - `_episodes_once`, 5 min memo - for MyAnimeList numbers, `page_ids`; also `page_year`) ; `season_year()` + TMDB seasons' `year` (metadata.py) used by `wanted_of` for anime only; `_page_years` + rewritten `_by_year` (name year exact, else the unique nearest year when all say one); `_by_episodes(alike, item, season)` uses the season's count and returns None on a tie -> choices. MATCH_TO_PLAY re-checked after `_by_ids`. `candidates` drops a card's "Loading... Play" from the shown name when the address shows it isn't the title's.
+- **Is this the right one?**: `Scraper.title_check/confirm_entry` (`told`, `confirmed` - kept like `pinned`), `App.title_check/confirm_title/_wrong_title/title_ask`, play_scraped returns `check` + mpv OSD; Shift+W (`input.conf` W -> `wrong-title` -> `watchlist-wrong-title`) sets `_title_ask`, `/api/version` returns `ask` (local only), `/api/title-ask` (LOCAL_ONLY), `/api/items/<id>/site-title`. app.js `titleCheck` (toast card) / `chooseSiteTitle` -> `pickSiteTitle` (shows years, "playing now").
+- **Find it myself**: `Scraper.learn_episode` (pinned entry = the page; `patterns[key] = {"url" with {n}, "offset"}` only when the address's number is the episode's or its absolute; earlier episode pages of the same title kept). Pin paths clear `patterns`.
+- **Site order**: settings `site_order` ("fastest" default, "mine"); `_online_race`: fastest = first to have it, mine = RACE_WAIT 90 s for the first.
+- Reviewed by an independent agent; all 10 findings fixed (see dist report).
+
 ## Round 1.4 (2026-11-13): every subtitle a site has, Sub / Dub on the right episode, quiet hidden pages
 
 Docs: `dist/1.4/` (update log, guide, `Watch Anything - Report.md`). Tests: `tests/test_round16.py`.

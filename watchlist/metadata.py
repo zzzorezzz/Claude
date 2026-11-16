@@ -243,7 +243,9 @@ class TMDB:
                         tmdb_collection=collection.get("id"))
         else:
             # Season 0 is "Specials" on TMDB; it's kept when it has episodes.
-            seasons = [{"number": s["season_number"], "episodes": s.get("episode_count") or 0}
+            # (each season's year: an anime site lists a show's seasons as titles of their own years)
+            seasons = [{"number": s["season_number"], "episodes": s.get("episode_count") or 0,
+                        **({"year": int(s["air_date"][:4])} if str(s.get("air_date") or "")[:4].isdigit() else {})}
                        for s in d.get("seasons", [])
                        if (s.get("season_number") or 0) > 0 or s.get("episode_count")]
             item["media_type"] = "tv"

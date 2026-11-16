@@ -623,6 +623,65 @@ def subs_signal(url, opts):
                            "forced": bool(x.get("f")), "default": bool(x.get("d"))})
     return True
 
+# Where the page is as its video plays: its address, and the episode it marks as the one playing
+# ("EP 5" highlighted in its list) - a site that went to another episode (the one it remembers
+# you watching last) is told apart.
+WHERE = "https://watchanything.invalid/where?d="
+WHERE_JS = r"""(() => {
+  if (window.top !== window || window.__waWhere) return; window.__waWhere = true;
+  let last = '';
+  const marked = () => {
+    const els = document.querySelectorAll('[aria-current="page"], [aria-current="true"], [aria-selected="true"], .active,'
+      + ' .current, .selected, .is-active, [data-active="true"]');
+    for (const el of els) {
+      const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 40) continue;
+      let m = t.match(/^(?:ep(?:isode)?\.?\s*)(\d{1,4})\b/i);
+      if (!m && el.closest('[class*="episode" i], [id*="episode" i]')) {
+        m = t.match(/^(\d{1,4})$/) || String(el.getAttribute('data-number') || el.getAttribute('data-num') || '').match(/^(\d{1,4})$/);
+      }
+      if (m) return Number(m[1]);
+    }
+    return 0;
+  };
+  const tell = () => {
+    const s = JSON.stringify({ h: location.href, a: marked() });
+    if (s === last) return;
+    last = s;
+    try { new Image().src = '__WHERE__' + encodeURIComponent(s); } catch (e) { /* not allowed here */ }
+  };
+  tell();
+  setInterval(tell, 1500);
+})();""".replace("__WHERE__", WHERE)
+
+# A page opened without what the site remembers of the last visit (its "continue watching"):
+# for a second look when the first went to another episode.
+CLEAN_JS = r"""(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) { /* not allowed here */ } })();"""
+
+
+def where_signal(url, opts):
+    """A page telling where it is (WHERE_JS) into opts["where"]: whether it was that."""
+    if not url.startswith(WHERE):
+        return False
+    import json
+    try:
+        got = json.loads(urllib.parse.unquote(url[len(WHERE):]))
+    except ValueError:
+        return True
+    if isinstance(got, dict):
+        marked = str(got.get("a") or "")
+        opts["where"] = {"href": str(got.get("h") or "")[:2000], "marked": int(marked) if marked.isdigit() and len(marked) <= 4 else 0}
+    return True
+
+
+def clean_next(on):
+    """This thread's next video catch opens its page without what the site remembers (CLEAN_JS)."""
+    _here.clean = bool(on)
+
+
+def _clean():
+    return bool(getattr(_here, "clean", False))
+
 
 LIST_ALL_JS = "window.__waListAll = true;"     # (SERVERS_JS: every language's servers - the Servers list)
 
@@ -933,7 +992,7 @@ def _hook(opts, core):
             opts["no_click"] = True
             args.Response = core.Environment.CreateWebResourceResponse(None, 204, "OK", "")
             return
-        if servers_signal(url, opts) or subs_signal(url, opts):
+        if servers_signal(url, opts) or subs_signal(url, opts) or where_signal(url, opts):
             args.Response = core.Environment.CreateWebResourceResponse(None, 204, "OK", "")
             return
         if catch and url.startswith(droidweb.MANIFEST):
@@ -983,7 +1042,10 @@ def _hook(opts, core):
         from .picker import TRACK_JS
         scripts.append(TRACK_JS)
     elif catch:
+        if opts.get("clean"):
+            scripts.append(CLEAN_JS)
         scripts.append(SUBS_JS)
+        scripts.append(WHERE_JS)
         scripts.append(AUTOPLAY_JS)
         if opts.get("list_all"):
             scripts.append(LIST_ALL_JS)
@@ -1190,7 +1252,7 @@ def catch_video(url, timeout=30, click=None):
     click = learned_click(url, click)
     if click and click.get("quick"):
         timeout = min(timeout, 15)
-    opts = {"adblock": True, "click": click}
+    opts = {"adblock": True, "click": click, "clean": _clean()}
     skip = _skip()
 
     def catch(video, headers):
@@ -1242,7 +1304,7 @@ def catch_video(url, timeout=30, click=None):
                                              0 if ".m3u8" in f[0].lower() or ".mpd" in f[0].lower() else 1,
                                              after.index(f)))
             return {"url": best[0], "headers": best[1], "subs": list(opts.get("subs") or []), "videos": [f[0] for f in found],
-                    "servers": servers_of(opts, url), "listed": list(opts.get("listed") or [])}
+                    "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where")}
         finally:
             try:
                 win.destroy()

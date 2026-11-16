@@ -158,6 +158,7 @@ class App:
         self._online_site_now = {}
         self._aisubs = {}                   # (item, episode) -> aisubs.Job making its subtitles
         self._sub_links = {}                # a site's subtitle files, through the app for the player (_sub_link)
+        self._title_ask = None              # "the wrong title" pressed in the player: the choices, for the window
         # Each title's choice of server or version, counted: a video found under an older choice
         # (the next episode, found ahead meanwhile) isn't kept.
         self._online_gen = {}
@@ -2388,6 +2389,8 @@ class App:
             threading.Thread(target=self._in_player, args=(session, self.use_server, args[1]), daemon=True).start()
         elif args[0] == "watchlist-other-site":
             threading.Thread(target=self._in_player, args=(session, self._other_site), daemon=True).start()
+        elif args[0] == "watchlist-wrong-title":
+            threading.Thread(target=self._in_player, args=(session, self._wrong_title), daemon=True).start()
 
     @staticmethod
     def _in_player(session, step, *args):
@@ -2971,7 +2974,7 @@ class App:
             return site, found
         raise OnlineError("; ".join(errors) or "no video site in Settings has it", choices, page)
 
-    RACE_WAIT = 5        # seconds the first site gets, once another has the video
+    RACE_WAIT = 90       # seconds the first site gets, once another has the video ("mine" in Settings)
 
     def _online_race(self, item, key, season, episode, track, sites, fresh=False):
         """No site chosen for it: every site searched at once. The first in order is played if
@@ -2992,6 +2995,9 @@ class App:
         for site in sites:
             threading.Thread(target=search, args=(site,), daemon=True).start()
         first, other_since, deadline = sites[0]["id"], None, time.time() + 240
+        # (Settings → Your own sites: whichever finds it first, or yours in order - the first
+        # waited for while it's still looking, up to a minute and a half)
+        wait = self.RACE_WAIT if self.settings.get().get("site_order") == "mine" else 0
         winner = None
         with cond:
             while winner is None and time.time() < deadline:
@@ -2999,7 +3005,9 @@ class App:
                 found = [x for x in sites if (results.get(x["id"]) or ("",))[0] == "ok"]
                 if head and head[0] == "ok":
                     winner = sites[0]
-                elif found and (head is not None or (other_since and time.time() - other_since >= self.RACE_WAIT)):
+                elif found and wait == 0:
+                    winner = next((x for x in sites if x in found), found[0])     # (the first to have it)
+                elif found and (head is not None or (other_since and time.time() - other_since >= wait)):
                     winner = found[0]
                 elif len(results) == len(sites):
                     break
@@ -3192,7 +3200,52 @@ class App:
         self._online_extras(session, item["id"], entry)
         if series:
             threading.Thread(target=self._link_around, args=(item["id"], site, key, session), daemon=True).start()
-        return dict(result, player="mpv", resumed_at=start, file=entry["name"], tried=tried)
+        check = self.title_check(item, site["id"], season)
+        if check:
+            year = f" ({check['year']})" if check.get("year") and str(check["year"]) not in check["name"] else ""
+            session.send(["show-text", f"From {site['name']}: {check['name']}{year}\nThe wrong title? Press Shift+W", 7000])
+        return dict(result, player="mpv", resumed_at=start, file=entry["name"], tried=tried, check=check)
+
+    def title_check(self, item, site_id, season=None, mark=True, asked=False):
+        """The title a site's episodes come from, the first time it plays from there (the window
+        asks "Is this the right one?"): {"site", "site_name", "name", "year", "choices"} or None."""
+        site = next((x for x in self._video_sites(item) if x["id"] == site_id), None)
+        got = self.scraper.title_check(item, site, season, mark, asked) if site else None
+        return dict(got, site=site["id"], site_name=site["name"]) if got else None
+
+    def confirm_title(self, item, body):
+        """"Yes, that's it" for the title found on a site."""
+        site = next((x for x in self._video_sites(item) if x["id"] == body.get("site")), None)
+        if not site:
+            raise ApiError("that video site isn't in Settings any more")
+        season = int(body["season"]) if str(body.get("season") or "").isdigit() else None
+        self.scraper.confirm_entry(item, site, season)
+        return {"ok": True}
+
+    def _wrong_title(self, session):
+        """"The wrong title" pressed in the player: the window shows that site's results to choose
+        from (the right one then plays from where you are, its episodes from it)."""
+        entry = session.current() or {}
+        got = self._online_found.get((session.item_id, entry.get("key")))
+        if not got or not entry.get("web"):
+            session.send(["show-text", "Only for episodes from your own sites", 3000])
+            return
+        item = self.store.get(session.item_id)
+        season, episode = self._key_numbers(entry["key"]) if ":" in entry["key"] else (None, None)
+        check = self.title_check(item, got[0]["id"], season, mark=False, asked=True) or {}
+        if not check.get("choices"):
+            session.send(["show-text", "Nothing else to choose from on this site - right-click the episode in "
+                                       "Watch Anything → Relink to give its page yourself", 6000])
+            return
+        self._title_ask = dict(check, id=os.urandom(5).hex(), item_id=item["id"],
+                               season=season, episode=episode, at=time.time())
+        session.send(["show-text", "Choose the right one in Watch Anything…", 4000])
+        threading.Thread(target=launcher.bring_to_front, daemon=True).start()
+
+    def title_ask(self):
+        """The choices "the wrong title" asked for (once)."""
+        ask, self._title_ask = self._title_ask, None
+        return ask if ask and time.time() - ask["at"] < 300 else None
 
     def _online_playlist(self, item, site, entry):
         """The player's playlist: every episode of the series, the one found first and the
@@ -3609,7 +3662,8 @@ class App:
         write_json(self._learned_path, webtools.LEARNED)
         # This episode's page, kept until Delete connections.
         if series:
-            self.scraper.set_episode(item, site, job.season, job.episode, page)
+            # (the page you found: the title on the site, and the way to its other episodes)
+            self.scraper.learn_episode(item, site, job.season, job.episode, page)
         else:
             self.scraper.pin_entry(item, site, page)
             self.scraper._remember(item["id"], site, movie_page={"entry": page, "url": page})
@@ -3949,6 +4003,7 @@ class Handler(BaseHTTPRequestHandler):
         ("GET", r"/api/ping", "ping"),
         ("GET", r"/api/state", "state"),
         ("GET", r"/api/version", "version"),
+        ("GET", r"/api/title-ask", "title_ask"),
         ("POST", r"/api/pair/request", "pair_request"),
         ("GET", r"/api/web/current", "web_current"),
         ("POST", r"/api/web/(\w+)/open", "web_open"),
@@ -4047,6 +4102,7 @@ class Handler(BaseHTTPRequestHandler):
         ("DELETE", r"/api/video-sites/teach/(\w+)", "teach_stop"),
         ("POST", r"/api/video-sites/diagnose", "diagnose_video_site"),
         ("POST", r"/api/items/(\w+)/scraped", "play_scraped"),
+        ("POST", r"/api/items/(\w+)/site-title", "confirm_title"),
         ("POST", r"/api/items/(\w+)/scraped/unlink", "scraped_unlink"),
         ("GET", r"/api/items/(\w+)/online/links", "online_links"),
         ("POST", r"/api/items/(\w+)/connections/clear", "clear_connections"),
@@ -4102,7 +4158,7 @@ class Handler(BaseHTTPRequestHandler):
     _out_headers = None  # headers this answer carries too (the pairing cookie)
 
     # What a phone over the network may not do: answer for this computer, or take devices out.
-    LOCAL_ONLY = {"pair_answer", "phone_remove_all", "phone_device_remove", "teach_start"}
+    LOCAL_ONLY = {"pair_answer", "phone_remove_all", "phone_device_remove", "teach_start", "title_ask"}
 
     def _allowed_host(self):
         if self.remote:
@@ -4402,7 +4458,15 @@ class Handler(BaseHTTPRequestHandler):
         out = {"version": self._version()}
         if not self.remote:
             out["pair"] = self.app.remote.devices.waiting()
+            ask = self.app._title_ask
+            out["ask"] = ask["id"] if ask and time.time() - ask["at"] < 300 else ""
         return out
+
+    def api_title_ask(self, body):
+        return {"ask": self.app.title_ask()}
+
+    def api_confirm_title(self, body, item_id):
+        return self.app.confirm_title(self.app.item(item_id), body)
 
     # ---- a phone playing on itself (webplay.py)
 

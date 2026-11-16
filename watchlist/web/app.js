@@ -280,8 +280,15 @@ async function checkForChanges() {
   if (document.hidden || S.checking) return;
   S.checking = true;
   try {
-    const { version } = await api('GET', '/api/version');
+    const { version, ask } = await api('GET', '/api/version');
     if (version !== S.version) await reload();
+    if (ask && ask !== S.titleAsk) {
+      // ("The wrong title" pressed in the player: the site's results, to choose the right one)
+      S.titleAsk = ask;
+      const got = (await api('GET', '/api/title-ask')).ask;
+      const item = got && findItem(got.item_id);
+      if (item) chooseSiteTitle(item, got, got.season ? { season: got.season, episode: got.episode } : null);
+    }
   } catch { /* the app is closing, or busy: try again next time */ } finally { S.checking = false; }
 }
 setInterval(checkForChanges, 6000);
@@ -5305,7 +5312,37 @@ async function playScraped(wrap, opts = {}) {
   if (res.player === 'web') openWebPlayer(res);
   closeModal(wrap);
   toast(res.player === 'browser' ? `Opened ${what} from ${res.site}` : `Playing ${what} from ${res.site}`);
+  if (res.check) titleCheck(item, res.check, wrap.st.ep);
   reload();
+}
+
+// The first time a title plays from a site: which title there it is, to check at a glance
+// ("Is this the right one?") - another season or a spin-off is one click from being put right.
+function titleCheck(item, ch, ep) {
+  const el = document.createElement('div');
+  el.className = 'toast title-check';
+  const year = ch.year && !String(ch.name).includes(String(ch.year)) ? ` (${ch.year})` : '';
+  el.innerHTML = `<div>Playing from ${esc(ch.site_name)}: <b>${esc(ch.name)}${esc(year)}</b>. Is this the right one?</div>
+    <div class="btns"><button class="btn btn-white" data-tc="yes">Yes</button><button class="btn btn-ghost" data-tc="no">Wrong one</button></div>`;
+  $('#toasts').append(el);
+  const gone = setTimeout(() => el.remove(), 25000);
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tc]');
+    if (!b) return;
+    clearTimeout(gone);
+    el.remove();
+    if (b.dataset.tc === 'yes') {
+      api('POST', `/api/items/${item.id}/site-title`, { site: ch.site, season: isSeries(item) && item.source === 'tmdb' ? ep?.season : '' })
+        .then(() => toast('Remembered')).catch(fail);
+    } else chooseSiteTitle(item, ch, ep);
+  });
+}
+
+// The site's results to choose the right title from (the one playing marked); it plays from them.
+function chooseSiteTitle(item, ch, ep) {
+  const wrap = openModal('', 'watch-modal');
+  wrap.st = { id: item.id, ep: ep ? { ...ep } : { ...item.progress } };
+  pickSiteTitle(wrap, ch, {});
 }
 
 // Finding a video yourself: the episode (or film) opens in the app's browser; play it there
@@ -5427,8 +5464,8 @@ function openPicker(item, opts = {}) {
 function pickSiteTitle(wrap, ch, opts = {}) {
   const item = findItem(wrap.st.id);
   const body = watchBody(wrap, `<h2>Which one is ${esc(item.title)}?</h2>
-    <p class="sub">On ${esc(ch.site_name)} - pick it and it's remembered.</p>
-    <div class="file-list pick-title">${ch.choices.map((c, i) => `<button data-pick="${i}"><span class="tag">${c.score}%</span><span class="fname">${esc(c.name)}</span></button>`).join('')}</div>
+    <p class="sub">On ${esc(ch.site_name)} - pick it and it's remembered.${ch.url ? ' The one playing now is marked.' : ''}</p>
+    <div class="file-list pick-title">${ch.choices.map((c, i) => `<button data-pick="${i}"><span class="tag">${c.score}%</span><span class="fname">${esc(c.name)}${c.year && !String(c.name).includes(String(c.year)) ? ` <span class="muted">(${esc(c.year)})</span>` : ''}${c.url === ch.url ? ' <span class="muted">· playing now</span>' : ''}</span></button>`).join('')}</div>
     <div class="btns" style="margin-top:14px"><button class="btn btn-ghost" data-x="none">None of these</button></div>`);
   body.addEventListener('click', (e) => {
     const pick = e.target.closest('[data-pick]');
@@ -6408,6 +6445,11 @@ async function openSettings(focus = '') {
       <div class="btns"><button class="btn btn-ghost btn-sm" type="button" data-s="svc-add">+ Add…</button></div>
       <div id="svc-picker" class="svc-picker hidden"></div></div>`)}
     ${card('video', 'Your own sites', `
+    <label class="field"><span>When a title has no site chosen</span>
+      <select class="select" name="site_order">
+        <option value="fastest" ${s.site_order !== 'mine' ? 'selected' : ''}>Play from whichever site finds it first</option>
+        <option value="mine" ${s.site_order === 'mine' ? 'selected' : ''}>Play from my sites in their order (wait for the first one)</option></select>
+      <small>All your sites are searched at once either way.</small></label>
     <div class="field"><div id="vsite-list"></div>
       <div class="btns"><button class="btn btn-ghost btn-sm" type="button" data-s="vsite-add">+ Add a site</button>
         <button class="btn btn-ghost btn-sm" type="button" data-s="rec-video">★ Add recommended</button>
@@ -6529,7 +6571,7 @@ async function openSettings(focus = '') {
     const f = new FormData(form);
     return {
       tmdb_api_key: f.get('tmdb_api_key'), mal_client_id: f.get('mal_client_id'), region: f.get('region'),
-      services: readServices(wrap), video_sites: readVideoSites(wrap),
+      services: readServices(wrap), video_sites: readVideoSites(wrap), site_order: f.get('site_order') || 'fastest',
       ...($('#site-list', wrap) ? { torrent_sites: readSites(wrap) } : {}),
       browser_path: f.get('browser_path'), sync_folder: f.get('sync_folder'),
       ...(form.downloads_folder ? { downloads_folder: f.get('downloads_folder') } : {}),
