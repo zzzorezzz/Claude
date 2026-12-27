@@ -71,6 +71,21 @@ class RealPlayerEndsTest(unittest.TestCase):
         subprocess.run([str(FFMPEG), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=60:size=160x120:rate=10",
                         "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "20", "-f", "hls", "-hls_time", "4",
                         "-hls_playlist_type", "vod", str(hls / "v.m3u8")], check=True)
+        # (keyframes 10 s apart: a seek lands well past where it was aimed, as on many sites)
+        sparse = cls.dir / "sparse"
+        sparse.mkdir()
+        subprocess.run([str(FFMPEG), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=40:size=160x120:rate=10",
+                        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "100", "-keyint_min", "100", "-sc_threshold", "0",
+                        "-f", "hls", "-hls_time", "10", "-hls_playlist_type", "vod", str(sparse / "v.m3u8")], check=True)
+
+    def serve(self, folder, handler=http.server.SimpleHTTPRequestHandler):
+        class Quiet(handler):
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(folder)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/v.m3u8"
 
     def session(self, entries, **kw):
         done, finished, told = threading.Event(), [], []
@@ -86,6 +101,22 @@ class RealPlayerEndsTest(unittest.TestCase):
         s.start()
         self.assertTrue(done.wait(40), "the player closes after the last episode")
         self.assertEqual(finished, ["1:1", "1:2"])
+
+    def test_skipping_ahead_with_the_arrow_then_playing_to_the_end_moves_on(self):
+        url = self.serve(self.dir / "sparse")
+        s, done, finished, told = self.session([{"path": url, "key": "1:1"}, {"path": url + "?2", "key": "1:2"}])
+        s.start()
+        self.addCleanup(s.stop)
+        end = time.time() + 20
+        while time.time() < end and not (s.pos and s.pos > 1):
+            time.sleep(0.1)
+        s.send(["seek", 3, "relative"])                 # (lands at the next keyframe, 10 s)
+        time.sleep(1.5)
+        s.send(["set_property", "speed", 8])
+        end = time.time() + 25
+        while time.time() < end and s.index == 0 and not s.ended:
+            time.sleep(0.2)
+        self.assertEqual((s.index, [a for a in told if a and str(a[0]).startswith("watchlist-early")]), (1, []))
 
     def test_a_sites_video_whose_pieces_stop_coming_isnt_its_end(self):
         broken = {"on": False}
@@ -130,7 +161,7 @@ class GotAgainTest(unittest.TestCase):
         self.app._online_found[(self.item["id"], "1:3")] = (SITE, self.found, time.time())
 
     def test_a_video_that_stopped_early_is_got_again_and_plays_on_from_there(self):
-        session = mock.Mock(item_id=self.item["id"])
+        session = mock.Mock(item_id=self.item["id"], ended=False)
         session.current.return_value = {"key": "1:3", "web": True}
         new = dict(self.found, url="https://cdn.test/new.m3u8")
         with mock.patch.object(self.app.scraper, "resolve", return_value=new) as resolve, \
@@ -142,8 +173,30 @@ class GotAgainTest(unittest.TestCase):
         self.assertEqual((entry["path"], at), ("https://cdn.test/new.m3u8", 812.5))
         self.assertEqual(self.app._online_found[(self.item["id"], "1:3")][1]["url"], "https://cdn.test/new.m3u8")
 
+    def test_moved_on_while_it_was_got_again_the_episode_playing_now_stays(self):
+        session = mock.Mock(item_id=self.item["id"], ended=False)
+        session.current.side_effect = [{"key": "1:3", "web": True}, {"key": "1:4", "web": True}]   # (> pressed meanwhile)
+        with mock.patch.object(self.app.scraper, "resolve", return_value=dict(self.found, url="https://cdn.test/new.m3u8")), \
+                mock.patch.object(self.app, "_site_subs", return_value=[]):
+            self.app._early_end(session, "812.5")
+        session.swap.assert_not_called()
+
+    def test_a_video_this_app_didnt_find_says_what_to_do(self):
+        session = mock.Mock(item_id=self.item["id"], ended=False)
+        session.current.return_value = {"key": "1:9", "web": True}            # (a party host's own video)
+        self.app._early_end(session, "60")
+        self.assertIn("press S", session.send.call_args[0][0][1])
+
+    def test_the_first_episode_not_opening_is_left_to_the_finder(self):
+        session = mock.Mock(item_id=self.item["id"], ended=False, played=False,
+                            entries=[{"key": "1:3", "label": "E3"}, {"key": "1:4"}])
+        with mock.patch.object(self.app, "_online_find") as find:
+            self.app._open_failed(session, "0")                     # (it tries the next server itself)
+        find.assert_not_called()
+
     def test_an_episode_that_couldnt_be_opened_is_found_again_in_its_place_once(self):
-        session = mock.Mock(item_id=self.item["id"], entries=[{"key": "1:2"}, {"key": "1:3", "label": "E3", "track": "sub"}])
+        session = mock.Mock(item_id=self.item["id"], ended=False, played=True,
+                            entries=[{"key": "1:2"}, {"key": "1:3", "label": "E3", "track": "sub"}])
         new = dict(self.found, url="https://cdn.test/again.m3u8")
         with mock.patch.object(self.app, "_online_find", return_value=(SITE, new)) as find, \
                 mock.patch.object(self.app, "_site_subs", return_value=[]):
@@ -195,6 +248,23 @@ class FinderTest(unittest.TestCase):
         self.assertFalse(scrape._another_of_it("https://m.test/watch/death-note-dub/ep-2", "https://m.test/watch/death-note"))
         self.assertFalse(scrape._another_of_it("https://a.test/watch/show-fc8mq/ep-3", "https://a.test/watch/show-fc8mq/ep-1"))
 
+    def test_finding_says_what_its_doing_to_the_window_waiting_for_it(self):
+        app = App(tempfile.mkdtemp(prefix="wa-r18-"))
+        self.addCleanup(app.shutdown)
+        t = threading.Thread(target=app.scraper._note, args=("Searching Miruro for https://x.test/q Show",))
+        t.start()
+        t.join()
+        from watchlist.server import Handler
+        h = Handler.__new__(Handler)
+        h.app = app
+        self.assertEqual(h.api_finding({}), {"note": "Searching Miruro for  Show"})
+        webtools.background()
+        try:
+            app.scraper._note("Looking ahead at episode 4")          # (the background's: not what you wait for)
+        finally:
+            webtools._here.background = False
+        self.assertEqual(h.api_finding({})["note"], "Searching Miruro for  Show")
+
     def test_the_browsers_error_page_isnt_a_page(self):
         self.assertTrue(scrape._browser_error("chrome-error://chromewebdata/"))
         self.assertFalse(scrape._browser_error("https://anizone.to/anime/x"))
@@ -204,8 +274,14 @@ class FinderTest(unittest.TestCase):
             self.assertFalse(scrape._exists("https://a.test/watch/show/ep-9"))
         with mock.patch.object(scrape, "fetch", return_value=("", "https://a.test/")):
             self.assertFalse(scrape._exists("https://a.test/watch/show"))
+        with mock.patch.object(scrape, "fetch", return_value=("", "https://a.test/watch/show")):
+            self.assertFalse(scrape._exists("https://a.test/watch/show/ep-9"))      # (up to the title's page)
+        with mock.patch.object(scrape, "fetch", return_value=("", "https://a.test/watch/show?id=1")):
+            self.assertFalse(scrape._exists("https://a.test/watch/show?ep=9"))      # (its episode dropped)
         with mock.patch.object(scrape, "fetch", return_value=("", "https://a.test/watch/show/ep-9")):
             self.assertTrue(scrape._exists("https://a.test/watch/show/ep-9"))
+        with mock.patch.object(scrape, "fetch", return_value=("", "https://a.test/w/show-123?id=ab9")):
+            self.assertTrue(scrape._exists("https://a.test/watch/show-123/ep-9"))   # (the site's own address for it)
 
     def test_a_playlist_is_read_once_for_the_checks_on_one_video_only(self):
         body = b"#EXTM3U\n#EXTINF:600,\na.ts\n#EXTINF:600,\nb.ts\n"
@@ -339,10 +415,27 @@ class ListTest(unittest.TestCase):
         item = a.store.add(new_item("tv", {"title": "Show", "source": "tmdb", "source_id": "tv/1"}))
         a.store.update(item["id"], {"positions": {"1:3": {"pos": 600, "dur": 1400, "at": time.time()}}})
         self.assertIn("1:3", b.store.get(item["id"])["positions"])
-        a.store.update(item["id"], {"positions": {}})                         # (finished)
+        a.store.update(item["id"], {"positions": {"1:3": None}})              # (finished)
         b.store.update(item["id"], {"review": {"stars": 4, "text": "", "at": time.time()}})
         self.assertEqual(a.store.get(item["id"])["positions"], {})
         self.assertEqual(b.store.get(item["id"])["positions"], {})
+
+    def test_a_place_saved_on_the_other_computer_a_moment_ago_stays(self):
+        a, b = App(self.root / "a"), App(self.root / "b")
+        self.addCleanup(a.shutdown)
+        self.addCleanup(b.shutdown)
+        for app in (a, b):
+            app.set_sync_folder(str(self.cloud))
+        item = a.store.add(new_item("tv", {"title": "Show", "source": "tmdb", "source_id": "tv/1"}))
+        from watchlist import store
+        with mock.patch.object(store, "CHECK_EVERY", 60):
+            a.store.get(item["id"])                                            # (a looked a moment ago)
+            b._save_position(item["id"], {"key": "1:2"}, 600, 1400)
+            a._save_position(item["id"], {"key": "1:3"}, 300, 1400)            # (within that moment)
+        self.assertEqual(sorted(a.store.get(item["id"])["positions"]), ["1:2", "1:3"])
+        self.assertEqual(sorted(b.store.get(item["id"])["positions"]), ["1:2", "1:3"])
+        a._finished_entry(item["id"], {"key": "1:3"})
+        self.assertEqual(sorted(b.store.get(item["id"])["positions"]), ["1:2"])
 
     def test_a_title_deleted_on_the_other_computer_stops_its_torrents_here(self):
         app = App(self.root / "t")
@@ -353,6 +446,16 @@ class ListTest(unittest.TestCase):
         with mock.patch.object(app.torrents, "forget_item") as forget:
             app.forget_deleted_torrents()
         forget.assert_called_once_with(item["id"])
+
+    def test_a_title_back_in_the_list_keeps_its_torrents(self):
+        app = App(self.root / "t2")
+        self.addCleanup(app.shutdown)
+        item = app.store.add(new_item("tv", {"title": "Back", "source": "tmdb", "source_id": "tv/8"}))
+        app.torrents.records = {"h": {"item_id": item["id"]}}
+        with mock.patch.object(app.store, "deleted_ids", return_value={item["id"]}), \
+                mock.patch.object(app.torrents, "forget_item") as forget:
+            app.forget_deleted_torrents()                  # (deleted there, then changed there after: it's back)
+        forget.assert_not_called()
 
     def test_a_file_a_phone_plays_isnt_deleted(self):
         app = App(self.root / "p")

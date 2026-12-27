@@ -469,7 +469,8 @@ class App:
     def forget_deleted_torrents(self):
         """A title deleted on the other computer: its torrents here stop and go too (only one the
         list says was deleted - never one it just can't see, a sync folder away for a moment)."""
-        gone = self.store.deleted_ids()
+        # (and not one that's in the list again: changed on the other computer after it was deleted)
+        gone = self.store.deleted_ids() - {i["id"] for i in self.store.list()}
         for item_id in {r.get("item_id") for r in list(self.torrents.records.values())} & gone:
             self.torrents.forget_item(item_id)
 
@@ -911,8 +912,9 @@ class App:
             return self.store.get(existing["id"])
         fresh = new_item("anime", info)
         patch = {k: fresh[k] for k in METADATA_FIELDS if k in fresh}
+        gone = {k: None for k in item.get("positions") or {} if k not in positions}     # (renumbered)
         patch.update(type="anime", source="mal", source_id=str(mal_id), progress=progress,
-                     positions=positions, updated=time.time())
+                     positions={**gone, **positions}, updated=time.time())
         self.library.reassign(item["id"], item["id"], flat)
         return self.store.update(item["id"], patch)
 
@@ -2207,12 +2209,10 @@ class App:
 
     def _save_position(self, item_id, entry, pos, dur):
         try:
-            item = self.store.get(item_id)
+            self.store.update(item_id, {"positions": {entry["key"]: {"pos": round(pos, 1), "dur": round(dur or 0, 1),
+                                                                     "at": time.time()}}})
         except KeyError:
             return
-        positions = dict(item["positions"])
-        positions[entry["key"]] = {"pos": round(pos, 1), "dur": round(dur or 0, 1), "at": time.time()}
-        self.store.update(item_id, {"positions": positions})
 
     def phone_progress(self, item_id, key, pos, dur, finished=False):
         """The phone player: where you are in an episode, or that you watched it to the end."""
@@ -2231,9 +2231,7 @@ class App:
             item = self.store.get(item_id)
         except KeyError:
             return
-        positions = dict(item["positions"])
-        positions.pop(entry["key"], None)
-        patch = {"positions": positions}
+        patch = {"positions": {entry["key"]: None}}
         key = entry["key"]
         if entry.get("torrent"):
             self.torrents.finished_watching(entry["torrent"]["hash"], entry["torrent"]["index"])
@@ -3910,21 +3908,27 @@ class App:
         key = entry.get("key") or ""
         got = self._online_found.get((session.item_id, key))
         if not got or not (entry.get("web") or entry.get("online")):
+            # (one this app didn't find - a watch party host's own video: it can't be got again here)
+            session.send(["show-text", "The video stopped early - press S for another server, or > for the next episode", 8000])
             return
-        item = self.store.get(session.item_id)
         try:
+            item = self.store.get(session.item_id)
             site, new, _ = self._found_again(item, key, entry, got)
         except scrape.ScrapeError as e:
             session.send(["show-text", f"Couldn't get it again ({e}) - press S for another server", 6000])
             return
+        except KeyError:
+            return
+        if session.ended or (session.current() or {}).get("key") != key:
+            return                         # (moved on meanwhile: what's playing now stays)
         session.swap(dict(self._web_entry(item, site, key, new), online=True), float(at))
 
     def _open_failed(self, session, index):
         """An episode from a site that couldn't be opened at all (its address had run out, the site
         turned it away): found again - once - and opened, rather than the next one in its place."""
         index = int(index)
-        if not 0 <= index < len(session.entries):
-            return
+        if not 0 <= index < len(session.entries) or not session.played or session.ended:
+            return                         # (the first one: the finder tries its next server itself)
         entry = session.entries[index]
         key, label = entry.get("key") or "", entry.get("label") or "That episode"
         slot = (session.item_id, key)
@@ -3941,6 +3945,8 @@ class App:
                                             prefer=got[0]["id"] if got else "", fresh=True)
         except OnlineError as e:
             session.send(["show-text", f"{label} couldn't be found again ({e})"[:200], 6000])
+            return
+        if session.ended or index >= len(session.entries) or session.entries[index].get("key") != key:
             return
         self._online_found[slot] = (site, found, time.time())
         session.replace_at(index, dict(self._web_entry(item, site, key, found), online=True))
@@ -5829,8 +5835,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_finding(self, body):
         """What the finder is doing now (shown under "Finding..."): its last step, in a few words."""
-        log = list(self.app.scraper.log[-1:])
-        note = re.sub(r"https?://\S+", "", log[0]).strip(" .:-") if log else ""
+        at, text = getattr(self.app.scraper, "last_note", None) or (0, "")
+        note = re.sub(r"https?://\S+", "", text).strip(" .:-") if time.time() - at < 30 else ""
         return {"note": note[:110]}
 
     def api_scraped_unlink(self, body, item_id):

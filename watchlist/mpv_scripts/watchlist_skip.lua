@@ -603,7 +603,9 @@ mp.observe_property("time-pos", "number", function(_, t)
     if not t then return end
     if known.last and t >= known.last and t - known.last < 1.5 and not mp.get_property_bool("seeking") then
         known.played = t
-        if known.target and t >= known.target and t - known.target < 3 then known.target = nil end
+        -- (playing on from it: the seek worked - wherever it landed, often the next keyframe a few
+        -- seconds past where it was aimed - so it's what was played that counts from here)
+        known.target = nil
     end
     known.last = t
 end)

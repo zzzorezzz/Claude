@@ -1066,7 +1066,8 @@ def cloudflare_check(text):
 def _exists(url, referer=""):
     """False when the site says there's no such page (404 / 410), or sends it elsewhere: to its
     home page, or to another episode or the title's page (an episode not out yet - "/ep-9" taken
-    to the first episode)."""
+    to the first episode). Another address for the same page (a site's own way of writing it,
+    naming no episode) is the page."""
     try:
         _, final = fetch(url, referer=referer, limit=4096, timeout=8)
     except ScrapeError as e:
@@ -1074,8 +1075,15 @@ def _exists(url, referer=""):
     asked, landed = urllib.parse.urlsplit(url), urllib.parse.urlsplit(final or url)
     if asked.path.strip("/") and not landed.path.strip("/"):
         return False
-    n = episode_in(url)
-    return not (n and episode_in(final or url) != n)
+    n, m = episode_in(url), episode_in(final or url)
+    if not n or m == n:
+        return True
+    if m is not None:
+        return False
+    # (no episode in where it went: up to the title's own page - "/show/ep-9" to "/show", or
+    # "?ep=9" dropped - isn't the episode)
+    up = landed.path.rstrip("/")
+    return not (up == asked.path.rstrip("/") or asked.path.startswith(up + "/"))
 
 
 def tmdb_id(item):
@@ -1254,7 +1262,7 @@ def _anikoto_listing(origin, show, referer):
         return got[1]
     listing = json.loads(fetch(f"{origin}/ajax/episode/list/{show}", referer=referer, xhr=True)[0])
     _LISTINGS[key] = (time.time(), listing)
-    for old in [k for k, v in _LISTINGS.items() if time.time() - v[0] > 600]:
+    for old in [k for k, v in list(_LISTINGS.items()) if time.time() - v[0] > 600]:
         _LISTINGS.pop(old, None)
     return listing
 
@@ -2361,6 +2369,9 @@ class Scraper:
 
     def _note(self, text):
         self.log.append(text)
+        from . import webtools
+        if not getattr(webtools._here, "background", False):
+            self.last_note = (time.time(), text)     # (what the search you're waiting for is doing: "Finding...")
 
     def _read(self, url, enough, referer="", got=None):
         """A page as (text, address): read as it is (`got`: read already), and when that isn't
@@ -3259,6 +3270,7 @@ class Scraper:
             tries = tries[:1]                 # (that server, checked: not the others instead)
         errors = []
         here = {k: getattr(self._here, k, None) for k in ("taken", "episode")}
+        here["log"] = self.log                         # (the servers' steps in this search's log)
 
         def attempt(x):
             for k, v in here.items():

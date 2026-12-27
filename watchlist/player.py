@@ -251,6 +251,7 @@ class Session:
         self._between, self._held, self._opened_at = False, {}, 0.0
         self.loaded = False          # the current entry's file is open (its extra tracks can be added)
         self.connected, self.error, self.ended = False, "", False
+        self.played = False          # something has played (the first episode isn't still opening)
         self.done = set()
         self.proc = None
         self._last_save = 0.0
@@ -348,7 +349,7 @@ class Session:
                     if name in ("time-pos", "duration") and data is not None and self._between:
                         self._held[name] = float(data)      # (the next file's: not this entry's)
                     elif name == "time-pos" and data is not None:
-                        self.pos, self.pos_at = float(data), time.monotonic()
+                        self.pos, self.pos_at, self.played = float(data), time.monotonic(), True
                         self._save()
                     elif name == "duration" and data is not None:
                         self.dur = float(data)

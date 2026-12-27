@@ -488,13 +488,16 @@ class Store:
                 self._save_local()
             if shared:
                 shared = copy.deepcopy(shared)
-                if isinstance(shared.get("positions"), dict) and isinstance(item.get("positions"), dict):
-                    # (a place taken away - an episode finished - stays as "done", with when, so the
-                    # other computer's older place for it doesn't come back with the next sync)
+                if isinstance(shared.get("positions"), dict):
+                    # (only the episodes named change - the other computer's place in another one,
+                    # merged in just now, stays. A place taken away (None: the episode finished)
+                    # stays as "done", with when, so the other computer's older place for it doesn't
+                    # come back with the next sync)
                     now = time.time()
-                    for k, v in item["positions"].items():
-                        if k not in shared["positions"]:
-                            shared["positions"][k] = v if isinstance(v, dict) and v.get("done") else {"done": True, "at": now}
+                    places = dict(item["positions"]) if isinstance(item.get("positions"), dict) else {}
+                    for k, v in shared["positions"].items():
+                        places[k] = {"done": True, "at": now} if v is None else v
+                    shared["positions"] = places
                 item.update(shared)
                 self._touch(item, shared)
                 self._save()
