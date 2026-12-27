@@ -126,6 +126,8 @@ def ai_order(settings, item, season, episode, candidates, source=""):
 
 def download(c):
     """A subtitle file's text (bytes), unpacked."""
+    if not str(c.get("url") or "").lower().startswith(("https://", "http://")):
+        raise SubError("that subtitle's address isn't a web address")      # (never a file on this computer)
     data = _get(c["url"])
     if data[:2] == b"\x1f\x8b":
         try:

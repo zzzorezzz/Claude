@@ -221,67 +221,16 @@ class StalledGuestTest(_Server):
             self.assertEqual(conn.sock.gettimeout(), partyserver.SEND_TIMEOUT)
 
 
-# ---- 3. the router's port is closed again
+# ---- 3. the router is never asked to open a port
 
-class _Router:
-    """A stand-in UPnP router: what it was asked to do."""
-
-    def __init__(self):
-        self.calls, self.open = [], set()
-
-    def gateways(self, timeout):
-        return [("http://192.168.1.1:5000/ctl/IPConn", "urn:schemas-upnp-org:service:WANIPConnection:1")]
-
-    def soap(self, control, kind, action, args, timeout):
-        args = dict(args)
-        self.calls.append((action, args))
-        port = int(args["NewExternalPort"])
-        (self.open.add if action == "AddPortMapping" else self.open.discard)(port)
-        return True
-
-
-class RouterPortTest(unittest.TestCase):
-    def setUp(self):
-        self.router = _Router()
-        for name in ("gateways", "soap"):
-            p = mock.patch.object(partyserver, "_" + name, getattr(self.router, name))
-            p.start()
-            self.addCleanup(p.stop)
-        p = mock.patch.object(partyserver, "local_address", return_value="192.168.1.20")
-        p.start()
-        self.addCleanup(p.stop)
-
-    def test_ending_the_party_closes_the_port_it_opened(self):
-        srv = partyserver.PartyServer()
-        port = srv.listen(0, "127.0.0.1")
-        self.assertTrue(partyserver.open_port(port))
-        self.assertEqual(self.router.open, {port})
-        add = self.router.calls[0][1]
-        self.assertEqual((add["NewInternalClient"], add["NewProtocol"]), ("192.168.1.20", "TCP"))
-        srv.stop()
-        self.assertEqual(self.router.open, set(), "the port is closed when the party ends")
-        self.assertEqual(self.router.calls[-1][0], "DeletePortMapping")
-        srv.stop()                                       # (twice: asked once)
-        self.assertEqual(len(self.router.calls), 2)
-
-    def test_closing_the_app_closes_it_too(self):
-        srv = partyserver.PartyServer()
-        self.addCleanup(srv.stop)
-        port = srv.listen(0, "127.0.0.1")
-        partyserver.open_port(port)
-        partyserver.close_ports()                         # (what runs as the app quits)
-        self.assertEqual(self.router.open, set())
-
-    def test_a_port_it_didnt_open_isnt_touched(self):
-        srv = partyserver.PartyServer()
-        srv.listen(0, "127.0.0.1")
-        srv.stop()
-        self.assertEqual(self.router.calls, [])
-
-    def test_a_router_that_says_no(self):
-        with mock.patch.object(partyserver, "_soap", side_effect=OSError("500")):
-            self.assertFalse(partyserver.open_port(45678))
-        self.assertFalse(partyserver.close_port(45678))
+class NoRouterPortTest(unittest.TestCase):
+    def test_nothing_asks_the_router_to_open_a_port(self):
+        # (the app never opens this computer to the internet: no UPnP, in parties or in torrents)
+        for name in ("open_port", "close_port", "public_address", "_gateways", "_soap"):
+            self.assertFalse(hasattr(partyserver, name), name)
+        from watchlist import torrents
+        source = open(torrents.__file__, encoding="utf-8").read()
+        self.assertIn('"enable_upnp": False, "enable_natpmp": False', source)
 
 
 # ---- 4. messages through the relay can't be sent again

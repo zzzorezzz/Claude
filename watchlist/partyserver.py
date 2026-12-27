@@ -12,15 +12,12 @@ Guests reach it one of two ways:
   people on the same network.
 """
 
-import atexit
 import json
 import math
 import queue
 import socket
 import threading
 import time
-import urllib.parse
-import urllib.request
 import uuid
 
 STATE_EVERY = 1.0
@@ -198,7 +195,7 @@ class PartyServer:
         return client
 
     def stop(self):
-        was_running, self.running = self.running, False
+        self.running = False
         if self.listener:
             try:
                 self.listener.close()
@@ -209,8 +206,6 @@ class PartyServer:
             self.clients.clear()
         for c in clients:
             c.close()
-        if was_running and self.port:
-            close_port(self.port)            # (the router's port, if it was opened for this party)
 
     def _read(self, client):
         strict = getattr(client.conn, "strict", False)
@@ -404,124 +399,6 @@ def local_address():
         return "127.0.0.1"
     finally:
         s.close()
-
-
-def public_address():
-    """This network's address on the internet, or ""."""
-    for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"):
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=6) as r:
-                ip = r.read(64).decode().strip()
-            if ip.count(".") == 3:
-                return ip
-        except Exception:  # noqa: BLE001
-            continue
-    return ""
-
-
-_opened = {}                     # port -> (control URL, service) of the router that opened it
-_opened_lock = threading.Lock()
-
-
-def _gateways(timeout):
-    """The routers on this network that can open ports (UPnP): [(control URL, service)]."""
-    import re
-    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
-           "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n").encode()
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
-    locations = []
-    try:
-        s.sendto(msg, ("239.255.255.250", 1900))
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                data, _ = s.recvfrom(4096)
-            except socket.timeout:
-                break
-            m = re.search(rb"(?im)^location:\s*(\S+)", data)
-            if m and m.group(1).decode() not in locations:
-                locations.append(m.group(1).decode())
-    except OSError:
-        return []
-    finally:
-        s.close()
-    found = []
-    for loc in locations:
-        try:
-            with urllib.request.urlopen(loc, timeout=timeout) as r:
-                desc = r.read(1 << 20).decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001 - another device, or it didn't answer
-            continue
-        for service in ("WANIPConnection:1", "WANIPConnection:2", "WANPPPConnection:1"):
-            m = re.search(r"<serviceType>urn:schemas-upnp-org:service:" + re.escape(service)
-                          + r"</serviceType>.*?<controlURL>([^<]+)</controlURL>", desc, re.S)
-            if m:
-                found.append((urllib.parse.urljoin(loc, m.group(1)), "urn:schemas-upnp-org:service:" + service))
-    return found
-
-
-def _soap(control, kind, action, args, timeout):
-    """Ask a router to do `action` ([(name, value)]). True if it did; it saying no is an error."""
-    fields = "".join(f"<{k}>{v}</{k}>" for k, v in args)
-    body = (f'<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
-            f's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
-            f'<u:{action} xmlns:u="{kind}">{fields}</u:{action}></s:Body></s:Envelope>').encode()
-    req = urllib.request.Request(control, data=body, headers={
-        "Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{kind}#{action}"'})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status == 200
-
-
-def open_port(port, timeout=4):
-    """Ask the router to send connections on `port` to this computer (UPnP). True if it did.
-    It's closed again by close_port() - the party's server does that when it stops, and
-    whatever's still open is closed as the app quits."""
-    me = local_address()
-    for control, kind in _gateways(timeout):
-        try:
-            if _soap(control, kind, "AddPortMapping", [
-                    ("NewRemoteHost", ""), ("NewExternalPort", port), ("NewProtocol", "TCP"),
-                    ("NewInternalPort", port), ("NewInternalClient", me), ("NewEnabled", 1),
-                    ("NewPortMappingDescription", "Watch Anything party"), ("NewLeaseDuration", 0)], timeout):
-                with _opened_lock:
-                    _opened[port] = (control, kind)
-                return True
-        except Exception:  # noqa: BLE001 - another router, or it said no
-            continue
-    return False
-
-
-def close_port(port, timeout=3):
-    """Ask the router to close a port open_port() opened. True if it did (False for a port
-    it didn't open)."""
-    with _opened_lock:
-        where = _opened.pop(port, None)
-    if not where:
-        return False
-    try:
-        return _soap(*where, "DeletePortMapping", [("NewRemoteHost", ""), ("NewExternalPort", port),
-                                                   ("NewProtocol", "TCP")], timeout)
-    except Exception:  # noqa: BLE001 - the router's gone, or it closed it itself
-        return False
-
-
-@atexit.register
-def close_ports():
-    """Every port this app opened on the router, closed (as the app quits)."""
-    for port in list(_opened):
-        close_port(port, timeout=2)
-
-
-def reachable_from_outside(address, port, timeout=5):
-    """Whether the port answers at the internet address (as a guest would reach it). Many
-    routers can't connect to their own outside address, so False isn't always the answer
-    for others - but True is."""
-    try:
-        with socket.create_connection((address, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def new_id():

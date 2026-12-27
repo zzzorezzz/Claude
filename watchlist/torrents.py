@@ -229,7 +229,7 @@ class _Peeker:
 
 class Torrents:
     SETTINGS = {"user_agent": "WatchAnything", "listen_interfaces": "0.0.0.0:6881,[::]:6881",
-                "enable_dht": True, "enable_lsd": True, "enable_upnp": True, "enable_natpmp": True,
+                "enable_dht": True, "enable_lsd": True, "enable_upnp": False, "enable_natpmp": False,
                 # As fast as the big torrent apps: more people at once, found quicker, and the
                 # ones that don't answer given up on sooner.
                 "connections_limit": 500, "connection_speed": 50, "peer_connect_timeout": 7,

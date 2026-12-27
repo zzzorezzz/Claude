@@ -198,12 +198,18 @@ def _run(cmd, timeout=4):
         return ""
 
 
+_TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _usable(ip):
+    """A home network's address (192.168.x, 10.x, 172.16-31.x) or Tailscale's (100.64-127.x) - never
+    a public one: a computer with an address the whole internet reaches doesn't listen on it."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return a.version == 4 and not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified)
+    return a.version == 4 and (a.is_private or a in _TAILSCALE) and not (
+        a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified)
 
 
 def interface_addresses():

@@ -138,7 +138,8 @@ def clean_ai_custom(helpers):
         url = str(x.get("url") or "").strip().rstrip("/")
         if not name and not url:
             continue
-        if not url.lower().startswith(("http://", "https://")):
+        local = re.match(r"http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", url, re.I)
+        if not (url.lower().startswith("https://") or local):
             raise ValueError(f'{name or "your AI helper"}: its address must start with https:// (or http:// on your computer)')
         kind = x.get("kind") if x.get("kind") in ("openai", "anthropic") else "openai"
         hid = re.sub(r"[^\w-]", "", str(x.get("id") or ""))[:16] or uuid.uuid4().hex[:8]

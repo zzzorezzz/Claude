@@ -1098,8 +1098,9 @@ class App:
         yield from more()
 
     def _party_direct(self):
-        """Your app as the server: guests come straight to your computer. Your router is asked
-        to let them in (UPnP); if it doesn't, it works only for people on your network.
+        """Your app as the server, for people on your network (the same Wi-Fi): guests come
+        straight to your computer. Your router is never asked to open a port - nothing of this
+        computer is opened to the internet (others join through the relay instead).
         ApiError straight away if it can't work at all."""
         own = partyserver.PartyServer()
         port = own.listen(8999 if not launcher.ANDROID else 0)
@@ -1109,16 +1110,10 @@ class App:
         except party_mod.PartyError as e:
             own.stop()
             raise ApiError(f"your app couldn't run the party itself ({e})", HTTPStatus.BAD_GATEWAY) from e
-        opened = partyserver.open_port(port)
-        outside = partyserver.public_address() if opened else ""
         local = partyserver.local_address()
-        if opened and outside:
-            address, note = f"{outside}:{port}", (f"Your app is the server: your router let it open port {port}, "
-                                                  "so people can join from anywhere.")
-        elif local and not local.startswith("127."):
-            address, note = f"{local}:{port}", ("Your app is the server, but your router didn't let it open a port: only "
-                                                "people on your network (the same Wi-Fi) can join. For others, set up your "
-                                                "own Syncplay server.")
+        if local and not local.startswith("127."):
+            address, note = f"{local}:{port}", ("Your app is the server: people on your network (the same Wi-Fi) can "
+                                                "join. For anyone else, start the party the usual way (through the relay).")
         else:
             party.leave("no network")
             own.stop()
@@ -6034,9 +6029,16 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get(key) == MASK:
                     body.pop(key)                 # (left as the phone was shown it)
             if isinstance(body.get("ai_custom"), list):
-                kept = {x.get("id"): x.get("key") for x in self.app.settings.get().get("ai_custom") or []}
-                body["ai_custom"] = [dict(x, key=kept.get(x.get("id"), "")) if isinstance(x, dict) and x.get("key") == MASK
-                                     else x for x in body["ai_custom"]]
+                # (a helper's hidden key stays only where it was: changed to another address from a
+                # phone, it has to be typed again - the key never goes to an address a phone chose)
+                kept = {x.get("id"): (x.get("key"), str(x.get("url") or "").rstrip("/"))
+                        for x in self.app.settings.get().get("ai_custom") or []}
+
+                def keep_key(x):
+                    key, url = kept.get(x.get("id"), ("", ""))
+                    return dict(x, key=key if url and str(x.get("url") or "").strip().rstrip("/") == url else "")
+                body["ai_custom"] = [keep_key(x) if isinstance(x, dict) and x.get("key") == MASK else x
+                                     for x in body["ai_custom"]]
         if "downloads_folder" in body:
             folder = str(body["downloads_folder"] or "").strip().strip('"')
             if folder and not os.path.isdir(folder):
