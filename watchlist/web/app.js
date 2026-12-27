@@ -2990,9 +2990,9 @@ async function openStartParty(item = null) {
       $('[data-p="not-working"]', out).addEventListener('click', () => {
         const direct = /@\d+\.\d+\.\d+\.\d+:\d+/.test(box.value);
         $('[data-p="not-working"]', out).closest('.btns').outerHTML = `<div class="small party-help">
-          ${direct ? `<p>This party runs on your host's own app. It only works if their router lets people in from outside
-            (or if you're on the same Wi-Fi as them). Ask them to start the party again: when Syncplay or the backup relay
-            works it goes there by itself, and then anyone can join. Or they can set up their own Syncplay server.</p>`
+          ${direct ? `<p>This party runs on your host's own app, for people on the same Wi-Fi as them. Not at their home?
+            Ask them to start the party again: when Syncplay or the backup relay works it goes there by itself, and then
+            anyone can join.</p>`
     : `<p>Check you copied the whole invite, and that the host's party is still on (ask them to send the invite again).
             If it still doesn't work, the server it's on may be down for you: the host can start it again - the app picks a
             server that works (or the backup relay) by itself.</p>`}
@@ -3014,33 +3014,31 @@ function openOwnServerGuide() {
     windows: `<ol>
       <li>Download <b>Syncplay for Windows</b> from <b>syncplay.pl</b> (Download) and install it.</li>
       <li>Start <b>Syncplay Server</b> (it comes with Syncplay - find it in the Start menu). Keep port <b>${port}</b> and start it.</li>
-      <li>When Windows Firewall asks, allow it (private and public networks).</li>
-      <li>For people outside your home: in your router's settings, forward <b>TCP port ${port}</b> to this PC.
-        People on your Wi-Fi don't need this.</li>
-      <li>Put its address below: your internet address (search “what is my IP”) and the port, like <code>203.0.113.5:${port}</code>
-        - or this PC's address on your Wi-Fi for people at home.</li></ol>`,
+      <li>When Windows Firewall asks, allow it on <b>private networks</b> only.</li>
+      <li>Put its address below: this PC's address on your Wi-Fi and the port, like <code>192.168.1.20:${port}</code>.
+        It's for people on your network - for everyone else, start the party the usual way (through the relay).</li></ol>`,
     mac: `<ol>
       <li>Open <b>Terminal</b> (Applications → Utilities). If macOS offers to install developer tools, accept.</li>
       <li>Run these, one at a time:<pre>git clone https://github.com/Syncplay/syncplay.git
 python3 -m pip install --user "twisted[tls]" certifi
 python3 syncplay/syncplayServer.py --port ${port}</pre>Leave the Terminal window open while you watch.</li>
       <li>When macOS asks if Python may accept incoming connections, allow it.</li>
-      <li>For people outside your home: in your router's settings, forward <b>TCP port ${port}</b> to this Mac.</li>
-      <li>Put its address below: your internet address (search “what is my IP”) and the port, like <code>203.0.113.5:${port}</code>.</li></ol>`,
+      <li>Put its address below: this Mac's address on your Wi-Fi and the port, like <code>192.168.1.20:${port}</code>.
+        It's for people on your network - for everyone else, start the party the usual way (through the relay).</li></ol>`,
     android: `<ol>
       <li>Install <b>Termux</b> from F-Droid (the Play Store version is outdated) and open it.</li>
       <li>Type these, one at a time:<pre>pkg install python git
 git clone https://github.com/Syncplay/syncplay.git
 pip install "twisted[tls]" certifi
 python syncplay/syncplayServer.py --port ${port}</pre>Keep Termux open (pull down its notification and choose <b>Acquire wakelock</b> so it keeps running).</li>
-      <li>For people outside your home: in your router's settings, forward <b>TCP port ${port}</b> to this phone.</li>
-      <li>Put its address below: your internet address (search “what is my IP”) and the port, like <code>203.0.113.5:${port}</code>.</li></ol>`,
+      <li>Put its address below: this phone's address on your Wi-Fi and the port, like <code>192.168.1.20:${port}</code>.
+        It's for people on your network - for everyone else, start the party the usual way (through the relay).</li></ol>`,
   };
   const wrap = openModal(`<button class="modal-close" aria-label="Close">×</button><div class="modal-pad own-server">
     <h2>Your own Syncplay server</h2>
     <p class="sub">Syncplay's free server program, run on this ${os === 'android' ? 'phone' : os === 'mac' ? 'Mac' : 'PC'} - your watch parties then go through it.</p>
     ${steps[os]}
-    <label class="field"><span>Your server's address</span><input class="input" id="own-server-addr" placeholder="203.0.113.5:${port}" value="${esc(S.settings?.party_server && !/^syncplay\.pl:/.test(S.settings.party_server) ? S.settings.party_server : '')}"></label>
+    <label class="field"><span>Your server's address</span><input class="input" id="own-server-addr" placeholder="192.168.1.20:${port}" value="${esc(S.settings?.party_server && !/^syncplay\.pl:/.test(S.settings.party_server) ? S.settings.party_server : '')}"></label>
     <div class="btns"><button class="btn btn-white" data-g="save">Use it for watch parties</button></div></div>`, 'own-server-modal');
   $('[data-g="save"]', wrap).addEventListener('click', async () => {
     const addr = $('#own-server-addr', wrap).value.trim();
