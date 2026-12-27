@@ -1139,15 +1139,18 @@ def other_episode(url, item, season, episode):
     return bool(m) and (int(m.group(1)), int(m.group(2))) != (int(season), int(episode))
 
 
-def _tmdb_watch(title_url, item, season=None, episode=None):
+def _tmdb_watch(title_url, item, season=None, episode=None, shape=None):
     """A title page addressed by TMDB's id (/title/tv/1399, /tv/1399) whose "Play" isn't a link:
-    the site's watch page for the same id (/watch/1399/4/4, /watch/559969), else None."""
+    the site's watch page for the same id (/watch/1399/4/4, /watch/559969), else None. `shape`:
+    which of _watch_shapes the site uses (_watch_shape, learned from a title before)."""
     kind, tid = tmdb_id(item)
     parts = urllib.parse.urlsplit(title_url)
     if not tid or "/watch" in parts.path or not re.search(r"/(?:title/)?(?:tv|movie|series|show)s?/" + tid + r"(?![0-9])", parts.path):
         return None
     origin = f"{parts.scheme}://{parts.netloc}"
     shapes = _watch_shapes(origin, kind, tid, season, episode)
+    if isinstance(shape, int) and 0 <= shape < len(shapes):
+        return shapes[shape]
     if len(shapes) == 1:
         return shapes[0]
     # Sites say it differently (/watch/1399/4/4, /watch/tv/1399/4/4): the one that's a page of
@@ -1158,6 +1161,14 @@ def _tmdb_watch(title_url, item, season=None, episode=None):
         if title is not False and title != generic:
             return url
     return shapes[0]
+
+
+def _watch_shape(title_url, item, season, episode, url):
+    """Which of _watch_shapes `url` is (None if it's none of them)."""
+    kind, tid = tmdb_id(item)
+    parts = urllib.parse.urlsplit(title_url)
+    shapes = _watch_shapes(f"{parts.scheme}://{parts.netloc}", kind, tid, season, episode) if tid else []
+    return shapes.index(url) if url in shapes else None
 
 
 def _watch_shapes(origin, kind, tid, season=None, episode=None):
@@ -1805,14 +1816,14 @@ def subtitle_tracks(urls, headers=None, listed=()):
     add([dict(x) for x in listed] + [{"url": u} for u in urls])
     while todo and len(tried) < 40:
         batch = []
-        while todo and len(batch) < 12:
+        while todo and len(batch) < 24:
             x = todo.pop(0)
             if x["url"] not in tried:
                 tried.add(x["url"])
                 batch.append(x)
         if not batch:
             break
-        with concurrent.futures.ThreadPoolExecutor(min(6, len(batch))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(min(12, len(batch))) as pool:
             texts = list(pool.map(lambda x: _read_sub(x["url"], headers), batch))
         for x, text in zip(batch, texts):
             if not text:
@@ -1850,7 +1861,18 @@ def subtitle_tracks(urls, headers=None, listed=()):
     good.sort(key=lambda x: (0 if x["lang"] == "en" and not x["forced"] and not x["dub"] else
                              1 if x["lang"] == "en" and not x["forced"] else 2 if x["lang"] == "en" else
                              3 if x["lang"] else 4, rank[x["default"]], x["label"].lower()))
-    return good[:80]
+    # (a site listing forty English files: six of each kind are plenty to choose from - and
+    # numbered, so the menu doesn't say "English" forty times)
+    kept, seen = [], {}
+    for x in good:
+        kind = (x["lang"], x["forced"], x["dub"], x["label"])
+        seen[kind] = seen.get(kind, 0) + 1
+        if seen[kind] > 6:
+            continue
+        if seen[kind] > 1:
+            x["label"] = f"{x['label']} {seen[kind]}"
+        kept.append(x)
+    return kept[:80]
 
 
 def pick_subtitle(urls, headers=None):
@@ -2937,6 +2959,15 @@ class Scraper:
         `fallback` False: only an episode it lists (not one guessed from its address)."""
         want_season = season if tv_season else None
         url = None
+        # A site whose title pages show no episodes - its watch pages go by TMDB's id (Atlantic's
+        # /watch/1396/1/3) - known from a title before: straight there, the page not read for them.
+        kind = tmdb_id(item)[0]
+        by_id = ((self.memory.get("_sites") or {}).get(site["url"]) or {}).get("watch_by_id") or {}
+        if fallback and not entry.get("pinned") and kind in by_id and (tv_season is not None or episode == 1):
+            watch = _tmdb_watch(entry["url"], item, season, episode, shape=by_id[kind])
+            if watch:
+                self._note(f"The site's episodes go by TMDB's id: {watch}")
+                return watch, [], entry["url"]
         for fresh in (False, True):
             idx = self._episode_index(site, item, entry, tv_season, fresh=fresh)
             eps, final = idx["eps"], idx["final"]
@@ -2979,6 +3010,12 @@ class Scraper:
                 watch = _tmdb_watch(entry["url"], item, season, episode)
                 if watch:
                     url = watch          # (a title page by TMDB id: its watch page by the same id)
+                    shape = _watch_shape(entry["url"], item, season, episode, watch)
+                    if shape is not None and kind:
+                        with self.lock:
+                            prefs = self.memory.setdefault("_sites", {}).setdefault(site["url"], {})
+                            prefs["watch_by_id"] = dict(prefs.get("watch_by_id") or {}, **{kind: shape})
+                        self._save()
                 self._note(f"No episode links on the page: trying {url}")
             if url or not idx.get("cached"):
                 break                                   # (else read again: a new episode may be out)

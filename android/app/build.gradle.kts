@@ -13,8 +13,8 @@ android {
         applicationId = "app.watchanything"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1410
-        versionName = "1.4.1"
+        versionCode = 1500
+        versionName = "1.5"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

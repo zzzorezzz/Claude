@@ -608,11 +608,15 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 and not re.search(r"thumbnail|\.(?:js|css|png|jpe?g|webp|svg|woff2?|gif)(?:\?|$)", u, re.I):
             if u not in opts["subs"]:
                 opts["subs"].append(u)
+        elif kind in ("Fetch", "XHR") and webtools.disguised_sub(u, "script", opts["subs"]):
+            opts["subs"].append(u)
 
     def on_response(u, mime, headers):
         if "mpegurl" in mime or "dash+xml" in mime or (mime.startswith("video/") and mime not in ("video/mp2t", "video/iso.segment")):
             keep(u, headers)                     # (a playlist's piece isn't the video)
-        elif ("text/vtt" in mime or "subrip" in mime or "x-ass" in mime or "x-ssa" in mime) and u not in opts["subs"]                 and not u.startswith(("blob:", "data:")):
+        elif ("text/vtt" in mime or "subrip" in mime or "x-ass" in mime or "x-ssa" in mime
+              or webtools.disguised_sub(u, mime, opts["subs"])) and u not in opts["subs"] \
+                and not u.startswith(("blob:", "data:")):
             opts["subs"].append(u)
 
     from . import droidweb

@@ -1,5 +1,16 @@
 # Notes: where we left off, and how the builds work
 
+## Round 1.5 (2026-12-27): the early end, faster finding, airing shows, the whole app judged
+
+Docs: `dist/1.5/`. Tests: `tests/test_round18.py` (real-mpv ones need `WATCHLIST_MPV` + `packaging/ffmpeg`).
+
+- **Early end** (Miruro "seek skips to the next episode"): `--keep-open=always` only with the watchlist_skip script (`scripted`); the Lua script decides the end: `at_the_end` (90% / last 120 s) -> `move_on`; else from a site -> `script-message watchlist-early-end <pos>` (pos = seek target until playback continues from it, else what was played); 3 at the same place -> OSD only. `App._early_end` -> `_found_again` (same server, fresh) -> `session.swap` (not if the key changed meanwhile). `watchlist-open-failed <index>` -> `_open_failed` (only once something played - the first is play_scraped's; once per 180 s) -> `session.replace_at`. Playlist start via `watchlist-start` script opt.
+- **Finder**: `outcomes()` - two servers at once (the next after 8 s or a failure, any success taken); `no_sub_switch` counted (3 misses); `_read_once` (`_READS` thread-local per video's checks); `_anikoto_listing` (5-min `_LISTINGS`) + raw AnikotoTV servers; cached videos > 300 s checked with `refused()`; `_another_of_it`, `_browser_error`, `_exists` (redirects home / to another episode / up to the title = missing; a site's own address naming no episode = there); background never switches titles. `Scraper.last_note` (not thread-local) -> `/api/finding`.
+- **Airing**: `metadata._tmdb_episode`, `anilist_airing` (MAL ids only); `App._airing_loop` (45 s, then 30 min; also `forget_deleted_torrents`), `refresh_airing`, `_anilist_patch`, `latest()` -> `/api/latest`; UI `episodeOut`, `.ep.unaired`, `drawLatest`.
+- **Store**: `update()` positions are per key (None = finished -> `{"done": True, "at"}` tombstone, hidden by `_view`); callers send only the key they change. `_take_mirror` at start / use_file; write-back when the cloud copy lacks ours.
+- **Security**: no UPnP/NAT-PMP anywhere (party direct = LAN only, torrents `enable_upnp` False); `remote._usable` private + Tailscale only; phone can't move an AI key to another URL; `ai_custom` http only for localhost; subtitles http(s) only.
+- Reviewed by an independent agent: 6 findings + 4 small ones, all fixed (see the dist report).
+
 ## Round 1.4.1 (2026-11-17): the right season and episode, "Is this the right one?", site order
 
 Docs: `dist/1.4.1/`. Tests: `tests/test_round17.py` (+ `tests/test_online_race.py` now sets `site_order`).

@@ -86,6 +86,10 @@ def one_site(site, root):
             return row
         row["started_in"] = _playing(s, 90)
         row["played_20s"] = _goes_on(s) if row["started_in"] is not None else 0
+        # (the site's subtitle tracks the player was given with it)
+        row["subs"] = [x.get("title") or x.get("lang") or "?" for x in (s.current() or {}).get("extras") or []
+                       if x.get("kind") == "sub"][:8]
+        row["server"] = (((s.current() or {}).get("party") or {}).get("stream") or {}).get("label") or ""
         # The Servers list, as the player's menu shows it; another server chosen (a dub first).
         t = time.time()
         got = app.server_list(s)

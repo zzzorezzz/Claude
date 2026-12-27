@@ -752,6 +752,21 @@ def background():
     _here.background = True
 
 
+_PICTURE_NAMED = re.compile(r"\.(?:jpe?g|png|webp)$", re.I)
+
+
+def disguised_sub(url, mime, subs):
+    """A caption file dressed up as a picture (Miruro's ASS subtitles at ".../a/....jpeg", sent as
+    application/octet-stream): an address named as a picture whose answer isn't one - or
+    (`mime` "script") that a page's script asks for itself rather than showing it, known before
+    its answer comes. Kept with the subtitles (a few at most) - each is read later to tell
+    (scrape.subtitle_tracks: a real picture is nothing it can read)."""
+    kind = (mime or "").split(";")[0].strip().lower()
+    return (kind in ("application/octet-stream", "binary/octet-stream", "text/plain", "script")
+            and bool(_PICTURE_NAMED.search(urllib.parse.urlsplit(url).path))
+            and url not in subs and sum(1 for s in subs if _PICTURE_NAMED.search(urllib.parse.urlsplit(s).path)) < 8)
+
+
 def carried(fn):
     """`fn` for another thread (a pool's) that looks things up as this one does: in the background,
     when this one is."""
@@ -1027,6 +1042,9 @@ def _hook(opts, core):
             subs = opts.setdefault("subs", [])
             if url not in subs:
                 subs.append(url)
+        elif catch and args.ResourceContext in (CoreWebView2WebResourceContext.Fetch, CoreWebView2WebResourceContext.XmlHttpRequest) \
+                and disguised_sub(url, "script", opts.get("subs") or []):
+            opts.setdefault("subs", []).append(url)
 
     core.WebResourceRequested += on_request
     if catch:
@@ -1039,7 +1057,8 @@ def _hook(opts, core):
                 h = args.Request.Headers
                 catch(str(args.Request.Uri), {"Referer": header(h, "Referer"), "Origin": header(h, "Origin"),
                                               "User-Agent": header(h, "User-Agent"), "Cookie": header(h, "Cookie")})
-            elif "text/vtt" in kind or "subrip" in kind or "x-ass" in kind or "x-ssa" in kind:
+            elif "text/vtt" in kind or "subrip" in kind or "x-ass" in kind or "x-ssa" in kind \
+                    or disguised_sub(str(args.Request.Uri), kind, opts.get("subs") or []):
                 # Captions at an address that doesn't say so: kept as subtitles, never the video.
                 url = str(args.Request.Uri)
                 subs = opts.setdefault("subs", [])
