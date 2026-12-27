@@ -132,6 +132,7 @@ class PageTest(unittest.TestCase):
                                         '<div class="type" data-type="dub"><ul><li data-sv-id="1" data-link-id="d1">HD-1</li>'
                                         '<li data-sv-id="2" data-link-id="d2">Vidstream-1</li></ul></div></div>'})
         calls = []
+        scrape._LISTINGS.clear()                 # (episode lists are kept a few minutes: not another test's)
 
         def fake(url, referer="", xhr=False, **kw):
             calls.append(url)

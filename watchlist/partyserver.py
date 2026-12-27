@@ -7,9 +7,8 @@ is sent to each about every second, with the timing each needs to allow for its 
 
 Guests reach it one of two ways:
 - through a public relay (relay.py), encrypted - nothing to set up, works from anywhere;
-- straight over the internet to the host's computer (the host's app as the server): a port
-  is opened on the host's router when the router allows it (UPnP), else it only works for
-  people on the same network.
+- straight to the host's computer (the host's app as the server), for people on the same
+  network - the router is never asked to open a port.
 """
 
 import json
