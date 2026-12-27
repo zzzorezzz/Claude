@@ -340,7 +340,7 @@ CLICK_JS = r"""(() => {
     }
     const d = dropdowns();
     if (d === 'chosen') { done(); return; }
-    if (want.exact && !d && !opened.size && tries >= (want.quick ? 5 : 12) && document.readyState === 'complete') { fetch('__NO_CLICK__').catch(() => {}); return; }   // (no such switch here)
+    if (want.exact && !d && !opened.size && tries >= (want.quick ? 8 : 12) && document.readyState === 'complete') { fetch('__NO_CLICK__').catch(() => {}); return; }   // (no such switch here)
     if (tries < 25) setTimeout(pick, d === 'opened' ? 350 : 600);
   };
   // A button to press before it (an episode's season, whose episodes only show once it's chosen).

@@ -3180,7 +3180,7 @@ class Scraper:
             # anime's: a show's or film's page has no Sub to press (and looking for one is slow).
             # (a site found before to have no Sub to press isn't looked over for one again: seconds each time)
             site_prefs = self.memory.setdefault("_sites", {}).setdefault(site["url"], {})
-            switch = None if auto_url != page_url or not anime or site_prefs.get("no_sub_switch") else {
+            switch = None if auto_url != page_url or not anime or (site_prefs.get("no_sub_switch") or 0) >= 3 else {
                 "id": "switch:sub", "label": "Sub", "kind": "sub", "url": "", "how": "click", "exact": True, "quick": True}
             if press:
                 label, _, first = press.partition("|")
@@ -3188,8 +3188,11 @@ class Scraper:
                 if first:
                     switch["first"] = first           # (its season's button, pressed before it)
             got = self._catch_stream(auto_url, switch)
-            if switch and switch["id"] == "switch:sub" and (getattr(self._here, "last_catch", None) or {}).get("no_click"):
-                site_prefs["no_sub_switch"] = True       # (none on this site's pages: not looked for again)
+            last = getattr(self._here, "last_catch", None) or {}
+            if switch and switch["id"] == "switch:sub" and (last.get("no_click") or last.get("pressed")):
+                # (none on this site's pages three times running: not looked for again - one pressed
+                # starts the count again)
+                site_prefs["no_sub_switch"] = 0 if last.get("pressed") else int(site_prefs.get("no_sub_switch") or 0) + 1
                 self._save()
             if not got and switch and switch["id"] == "switch:sub":
                 # (pressing its Sub got nothing: the page as it plays by itself - Sub, on most sites)
@@ -3255,7 +3258,11 @@ class Scraper:
         if asked and not remember:
             tries = tries[:1]                 # (that server, checked: not the others instead)
         errors = []
-        for x in tries:
+        here = {k: getattr(self._here, k, None) for k in ("taken", "episode")}
+
+        def attempt(x):
+            for k, v in here.items():
+                setattr(self._here, k, v)          # (what this find knows, in a thread of its own)
             try:
                 got = self._stream_video(site, page_url, entry, prefs, x, text, final, caught_none=auto_missed)
                 if _trailer(got["url"]):
@@ -3264,10 +3271,46 @@ class Scraper:
                     raise ScrapeError(f"no video there ({str(got['url'])[:40]})")      # (about:blank, a player's own blob:)
                 if f"url:{got['url']}" in skip:
                     raise ScrapeError("the same video as the one that didn't play")
-                if got["url"] in (getattr(self._here, "taken", None) or ()):
+                if got["url"] in (here["taken"] or ()):
                     raise ScrapeError("the same video another episode played - not this one's")
+                return got, None
             except ScrapeError as e:
-                errors.append(f"{x['label'] if x else 'the page'}: {e}")
+                return None, e
+
+        # (a server that hasn't answered in 8 seconds gets the next one tried alongside it - a site
+        # whose first server is down isn't half a minute per server - the first in order taken
+        # when it plays)
+        from . import webtools
+        pool = ThreadPoolExecutor(2) if len(tries) > 1 and self._catcher() else None
+        pending = {}
+
+        def start(i):
+            if pool and i < len(tries) and i not in pending:
+                pending[i] = pool.submit(webtools.carried(attempt), tries[i])
+        def outcomes():
+            """(server, video, error) as they come in: the first in order, then - when one hasn't
+            answered in 8 s, or didn't play - the next alongside; a video from either is taken."""
+            if not pool:
+                for x in tries:
+                    yield (x, *attempt(x))
+                return
+            start(0)
+            nxt, told = 1, set()
+            while len(told) < len(tries):
+                running = [f for j, f in pending.items() if j not in told and not f.done()]
+                done = concurrent.futures.wait(running, timeout=8, return_when=concurrent.futures.FIRST_COMPLETED)[0]                     if running else set()
+                for j in sorted(j for j, f in pending.items() if j not in told and f.done()):
+                    told.add(j)
+                    yield (tries[j], *pending[j].result())
+                alive = sum(1 for j, f in pending.items() if j not in told and not f.done())
+                if (not done or alive < 2) and nxt < len(tries):
+                    start(nxt)
+                    nxt += 1
+                elif not alive and nxt >= len(tries) and len(told) < len(tries):
+                    break
+        for x, got, err in outcomes():
+            if err is not None:
+                errors.append(f"{x['label'] if x else 'the page'}: {err}")
                 self._note(f"  {errors[-1]}")
                 continue
             out.update(url=got["url"], referer=got["referer"], headers=got.get("headers") or {}, subtitle=got.get("subtitle") or "",
@@ -3280,8 +3323,12 @@ class Scraper:
             videos = {k: v for k, v in (mem.get("videos") or {}).items() if time.time() - v.get("at", 0) < VIDEO_FOR}
             videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
             self._remember(item["id"], site, videos=videos)
+            if pool:
+                pool.shutdown(wait=False)          # (one still trying another server finishes by itself)
             return self._with_quality(out, prefs)
 
+        if pool:
+            pool.shutdown(wait=False)
         raise ScrapeError("; ".join(errors) if errors else "no video the player can use was found on the episode's page",
                           page=page_url)
 
