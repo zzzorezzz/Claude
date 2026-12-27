@@ -78,11 +78,16 @@ async function api(method, path, body) {
   let res;
   try {
     res = await fetch(path, opts);
+    api.misses = 0;
   } catch {
     if (REMOTE) {
-      showUnreachable();                       // (a phone: the PC is asleep, closed, or on another network)
+      // (a phone: the PC is asleep, closed, or on another network - said once a few requests in a
+      // row haven't reached it: a moment's Wi-Fi blip mid-video isn't that; the player's own
+      // reports of where it is wait longer still)
+      api.misses = (api.misses || 0) + 1;
+      if (api.misses >= (/\/api\/web\/\w+\/state$/.test(path) ? 4 : 2)) showUnreachable();
       const err = new Error("Your PC isn't reachable right now");
-      err.shown = true;
+      err.shown = !!document.getElementById('away-screen');       // (else a toast says so, for what was pressed)
       throw err;
     }
     throw new Error('The Watch Anything window lost its connection - is the app still running?');
@@ -106,6 +111,23 @@ async function api(method, path, body) {
   if (data && data.open_here) openHere(data.open_here);
   if (data && data.player === 'web' && data.session && data.entries) openWebPlayer(data);   // (a phone: its own player)
   return data;
+}
+
+// Text copied: by the browser's clipboard where it's allowed (this computer), else the old way
+// (a phone over your network, where pages aren't https). True when it was copied.
+async function copyText(text) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch { /* the old way */ }
+  const box = document.createElement('textarea');
+  box.value = text;
+  box.setAttribute('readonly', '');
+  box.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.append(box);
+  box.select();
+  box.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  box.remove();
+  return ok;
 }
 
 function toast(message, kind = '') {
@@ -1656,7 +1678,9 @@ async function openUseMal(item) {
 async function toggleWatched(id) {
   const item = findItem(id);
   const watched = !item.in_watched;
-  upsert(await api('PUT', `/api/items/${id}`, { watched }));
+  try {
+    upsert(await api('PUT', `/api/items/${id}`, { watched }));
+  } catch (e) { fail(e); return; }               // (said, not lost: it's called without waiting for it)
   render(); refreshOpenTitle();
   toast(watched ? `${item.title} moved to Watched` : `${item.title} is back in your list`);
 }
@@ -1692,6 +1716,14 @@ function openModal(html, cls = '') {
   modalsInert();
   const modal = $('.modal', wrap);
   modal.tabIndex = -1;
+  // (a window, to screen readers: named by its heading, the page behind it out of reach)
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  const heading = $('h1, h2', modal);
+  if (heading) {
+    heading.id = heading.id || `dlg-${Math.random().toString(36).slice(2, 9)}`;
+    modal.setAttribute('aria-labelledby', heading.id);
+  }
   modal.focus({ preventScroll: true });
   return wrap;
 }
@@ -1699,6 +1731,9 @@ function openModal(html, cls = '') {
 function modalsInert() {
   const open = $('#modal-root').children.length > 0;
   ['#view', '#nav', '#tabbar'].forEach((sel) => { const el = $(sel); if (el) el.inert = open; });
+  // (windows over windows: only the top one takes the keyboard)
+  const wins = [...$('#modal-root').children];
+  wins.forEach((w, i) => { w.inert = i < wins.length - 1; });
 }
 
 // The bar at the bottom of a phone: a section, from wherever you are (what's open closes).
@@ -2027,9 +2062,9 @@ function drawAiList(wrap) {
     if (!c) return '';
     const rest = (st.status.ai_resting || {})[id];
     return `<div class="ai-row custom" data-id="${id}"><span class="ai-n">${i + 1}</span><div class="svc-main">
-        <div class="svc-line"><input class="input ai-name" value="${esc(c.name)}" placeholder="Name">
+        <div class="svc-line"><input class="input ai-name" aria-label="Name" value="${esc(c.name)}" placeholder="Name">
           <select class="select ai-kind" title="The kind of API it has"><option value="openai" ${c.kind !== 'anthropic' ? 'selected' : ''}>OpenAI-style API</option><option value="anthropic" ${c.kind === 'anthropic' ? 'selected' : ''}>Anthropic (Claude) API</option></select></div>
-        <div class="svc-line"><input class="input ai-url" value="${esc(c.url)}" placeholder="https://api.example.com/v1" spellcheck="false"></div>
+        <div class="svc-line"><input class="input ai-url" aria-label="Address" value="${esc(c.url)}" placeholder="https://api.example.com/v1" spellcheck="false"></div>
         <div class="svc-line"><input class="input ai-key" type="password" value="${esc(c.key)}" placeholder="API key${/localhost|127\.0\.0\.1/.test(c.url) ? ' (not needed on your computer)' : ''}">
           <input class="input ai-model" value="${esc(c.model)}" placeholder="Model (empty: the app picks a quick one)" spellcheck="false">
           <button class="btn btn-ghost btn-sm" type="button" data-s="ai-test-custom">Test</button></div>
@@ -2815,7 +2850,7 @@ async function partyDockClick(e) {
       try { party.st = await api('POST', '/api/party/host', { name }); drawPartyDock(); toast(`${name} is the host now`); } catch (err) { fail(err); }
     } else if (a === 'copy') {
       const code = party.st.invite;
-      navigator.clipboard?.writeText(code).then(() => toast('Invite copied - send it to them'), () => toast(code));
+      copyText(code).then((ok) => toast(ok ? 'Invite copied - send it to them' : `Your invite: ${code}`));
     } else if (a === 'share') {
       phone()?.share(`Watch with me in Watch Anything - paste this into Watch together: ${party.st.invite}`);
     } else if (a === 'leave') {
@@ -2851,6 +2886,12 @@ async function pollParty() {
 }
 
 async function openStartParty(item = null) {
+  if (opening.has('party')) return;
+  opening.add('party');
+  try { await openStartPartyNow(item); } finally { opening.delete('party'); }
+}
+
+async function openStartPartyNow(item) {
   const inParty = party.st?.active;
   let options = '', avail = [], local = {};
   const series = item && isSeries(item);
@@ -2932,7 +2973,7 @@ async function openStartParty(item = null) {
       out.innerHTML += `<div class="party-invite"><b>Send this invite</b>
         <textarea class="input" rows="3" readonly>${esc(r.code)}</textarea>
         <div class="btns"><button class="btn btn-white btn-sm" data-p="copy">Copy</button><button class="btn btn-ghost btn-sm" data-p="done">Done</button></div></div>`;
-      $('[data-p="copy"]', out).addEventListener('click', () => { navigator.clipboard?.writeText(r.code); toast('Invite copied'); });
+      $('[data-p="copy"]', out).addEventListener('click', async () => toast(await copyText(r.code) ? 'Invite copied' : `Your invite: ${r.code}`));
       $('[data-p="done"]', out).addEventListener('click', () => closeModal(wrap));
     } catch (err) {
       if (err.code === 'no_server') {
@@ -2962,18 +3003,27 @@ async function openStartParty(item = null) {
   const box = $('.party-paste', wrap);
   if (!box) return;
   const join = $('[data-p="join"]', wrap);
-  box.addEventListener('input', async () => {
+  // (the invite looked at once typing stops - and only the latest answer counts, not one that
+  // comes back late for half of it)
+  let peekTimer = 0, peekSeq = 0;
+  box.addEventListener('input', () => {
     const code = box.value.trim();
     join.disabled = true;
     $('#party-peek', wrap).innerHTML = '';
+    clearTimeout(peekTimer);
     if (!code) return;
-    try {
-      const inv = await api('POST', '/api/party/peek', { code });
-      $('#party-peek', wrap).innerHTML = `<div class="party-what">${inv.host ? `${esc(inv.host)}'s party` : 'A watch party'}${inv.title ? ` · started with ${esc(inv.title)}` : ''}</div>`;
-      join.disabled = false;
-    } catch (err) {
-      $('#party-peek', wrap).innerHTML = `<p class="bad small">${esc(err.message)}</p>`;
-    }
+    const seq = ++peekSeq;
+    peekTimer = setTimeout(async () => {
+      try {
+        const inv = await api('POST', '/api/party/peek', { code });
+        if (seq !== peekSeq || !wrap.isConnected) return;
+        $('#party-peek', wrap).innerHTML = `<div class="party-what">${inv.host ? `${esc(inv.host)}'s party` : 'A watch party'}${inv.title ? ` · started with ${esc(inv.title)}` : ''}</div>`;
+        join.disabled = false;
+      } catch (err) {
+        if (seq !== peekSeq || !wrap.isConnected) return;
+        $('#party-peek', wrap).innerHTML = `<p class="bad small">${esc(err.message)}</p>`;
+      }
+    }, 350);
   });
   join.addEventListener('click', async () => {
     join.disabled = true;
@@ -3225,8 +3275,11 @@ function refreshOpenTitle() {
   });
 }
 
-// Everything a title page shows: if none of it changed, the page isn't redrawn.
-const titleSig = (item) => JSON.stringify([item.modified, item.local_folder, item.local_broken,
+// Everything a title page shows: if none of it changed, the page isn't redrawn. (Not when it was
+// changed, nor your place in an episode: an episode playing saves that every few seconds, and the
+// page drawn again each time closes its menus and loses your place on it.)
+const TITLE_QUIET = new Set(['modified', 'fm', 'positions', 'last_played', 'opened_at', 'updated', 'watching']);
+const titleSig = (item) => JSON.stringify([Object.keys(item).filter((k) => !TITLE_QUIET.has(k)).sort().map((k) => [k, item[k]]),
   (S.library.items || {})[item.id], S.collections.length, S.status.player, S.status.mpv]);
 
 function drawTitle(wrap) {
@@ -3296,7 +3349,6 @@ function drawTitle(wrap) {
           <button class="btn btn-grey" data-t="party" title="Host a watch party: watch in sync with someone else, each on your own computer">${ICON.people} Watch together</button>
           <button class="btn btn-grey" data-t="trailer">${ICON.play} ${item.trailer ? 'Trailer' : 'Find trailer'}</button>
           <button class="btn btn-grey" data-t="all-watched" title="${item.in_watched ? 'Put it back in your everyday rows' : `Mark the whole ${isSeries(item) ? 'show' : 'film'} as watched: it moves to the Watched page`}">${item.in_watched ? '↩ Back to my list' : `${ICON.check} Watched it all`}</button>
-          <button class="btn btn-grey" data-t="clear-links" title="Remove everything this title is connected to: its links to your own sites, the folder or file you chose and its magnet">Delete connections</button>
           <button class="btn-round" data-t="menu" title="Collections & more">${ICON.plus}</button>
           <button class="btn-round" data-t="remove" title="Remove from list">${ICON.trash}</button>
         </div>
@@ -3318,10 +3370,12 @@ function drawTitle(wrap) {
       </div>
       <aside class="tm-side">${side.join('')}</aside>
     </div>
+    ${series ? '<section class="tm-section"><h3>Episodes<span class="spacer"></span><span id="ep-picker"></span></h3><div id="ep-summary"></div><div class="episodes" id="ep-list"></div></section>' : ''}
     <section class="tm-section review-section"><h3>Personal Review<span class="muted small review-note">just for you - it stays in this app</span></h3>
       <div id="review">${reviewHTML(item, wrap.st.reviewEdit, wrap.st.reviewEdit ? draft : null)}</div></section>
     <section class="tm-section full-only"><h3>On your ${pcName()}<span class="spacer"></span>
-      <button class="btn btn-ghost btn-sm" data-t="ep-links" title="Every ${series ? 'episode' : 'file'} and the file or torrent it plays from - change any of them">${series ? 'See how the episodes are connected' : 'See which file plays'}</button></h3>
+      <button class="btn btn-ghost btn-sm" data-t="ep-links" title="Every ${series ? 'episode' : 'file'} and the file or torrent it plays from - change any of them">${series ? 'See how the episodes are connected' : 'See which file plays'}</button>
+      <button class="btn btn-ghost btn-sm" data-t="clear-links" title="Remove everything this title is connected to: its links to your own sites, the folder or file you chose and its magnet">Delete connections</button></h3>
       <div class="folder-line" id="folder-line"></div></section>
     <section class="tm-section full-only" id="torrent-section"><h3>Stream from a torrent<span class="spacer"></span>
       <button class="btn btn-ghost btn-sm" data-t="torrents-window">${ICON.download || '⇩'} Torrents window</button></h3>
@@ -3331,7 +3385,6 @@ function drawTitle(wrap) {
       <div id="extra-body"></div></details></section>
     <section class="tm-section hidden" id="online-section"><h3>Watch online (my sites)</h3><div id="online-links"></div></section>
     <section class="tm-section" id="subs-section"><h3>Subtitles</h3><div id="subs-bar"></div></section>
-    ${series ? '<section class="tm-section"><h3>Episodes<span class="spacer"></span><span id="ep-picker"></span></h3><div id="ep-summary"></div><div class="episodes" id="ep-list"></div></section>' : ''}
     </div><aside class="tm-related" id="related"></aside></div>`;
   if (draft?.focused) {
     const again = $('.rv-input', modal);
@@ -4933,19 +4986,26 @@ async function drawEpisodes(wrap) {
         ${f.torrent && !f.torrent.complete ? `<button class="ep-move" data-whole="${esc(key)}" title="Download this episode whole now, without playing it (faster than while streaming). It's deleted like the others unless Keep downloaded episodes is ticked">⤓ Download</button>` : ''}
         ${!f.stream || (f.torrent && f.torrent.progress > 0) ? `<button class="ep-move ep-del" data-del="${esc(key)}" title="${f.torrent ? 'Delete what\'s downloaded of this episode' : 'Move this file to the Recycle Bin / Trash'}">${ICON.trash}</button>` : ''}</div>` : '');
     if (d) {
-      rows.push(`<div class="ep ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
+      rows.push(`<div class="ep ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" tabindex="0" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
         <div class="ep-num">${n}</div>
         ${d.still ? `<img class="ep-thumb" src="${esc(d.still)}" alt="" loading="lazy">` : `<div class="ep-thumb">${ICON.play}</div>`}
         <div><div class="ep-title">${esc(d.name || `Episode ${n}`)}${d.runtime ? `<small>${d.runtime}m</small>` : ''}</div>
           <div class="ep-desc">${esc(d.overview)}</div>${bar}</div>
         <div class="ep-tags">${tags}${epMore(key, n)}</div></div>`);
     } else {
-      rows.push(`<div class="ep compact ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
+      rows.push(`<div class="ep compact ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" tabindex="0" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
         <div class="ep-num">${n}</div><div><div class="ep-title">Episode ${n}</div>${bar}</div><div class="ep-tags">${tags}${epMore(key, n)}</div></div>`);
     }
   }
   list.innerHTML = rows.join('');
 }
+
+// An episode row with the keyboard: Enter plays it (as a click does).
+document.addEventListener('keydown', (e) => {
+  if ((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches?.('.ep[data-ep]')) return;
+  e.preventDefault();
+  e.target.click();
+});
 
 const epMore = (key, n) => `<button class="ep-more" type="button" data-epmore="${esc(key)}" aria-label="More for episode ${n}">⋯</button>`;
 
@@ -5005,6 +5065,8 @@ async function chooseFolder(item) {
 // straight away; else, with both your video sites and streaming services, you
 // choose (with only one of them, that one is used). Nothing set up: you choose.
 function openWatch(item, ep, { player = '', how = '', site = '' } = {}) {
+  // (one play at a time: a second click while it's getting ready isn't a second play)
+  if ($$('#modal-root .watch-modal').some((m) => m.closest('.overlay')?.st?.id === item.id)) return;
   const wrap = openModal('', 'watch-modal');
   wrap.st = { id: item.id, ep: ep ? { ...ep } : { ...item.progress }, player, how, site };
   decideWatch(wrap);
@@ -5280,7 +5342,11 @@ function watchChoice(wrap, { reason = '' } = {}) {
   if (tor.available && !stream) {
     api('GET', `/api/items/${item.id}/torrents`).then((d) => {
       wrap.st.keep = d.keep;
-      if (wrap.st.torrentCount !== d.torrents.length) { wrap.st.torrentCount = d.torrents.length; if (wrap.isConnected && $('#w-magnet', wrap)) watchChoice(wrap, { reason }); }
+      // (drawn again only when the torrents changed since it was drawn - and not over a magnet being typed in)
+      const typing = $('#w-magnet', wrap)?.value;
+      const was = wrap.st.torrentCount;
+      wrap.st.torrentCount = d.torrents.length;
+      if (was !== undefined && was !== d.torrents.length && wrap.isConnected && $('#w-magnet', wrap) && !typing) watchChoice(wrap, { reason });
     }).catch(() => {});
   }
 }
@@ -5295,7 +5361,13 @@ async function addMagnetAndStream(wrap) {
   const magnet = $('#w-magnet', wrap)?.value.trim();
   if (!magnet) { toast('Paste the magnet link first'); return; }
   watchBody(wrap, '<div class="center"><div class="spinner"></div><h2>Getting the torrent\'s list of files…</h2><p class="muted">From the people sharing it - usually a few seconds.</p></div>');
-  await api('POST', `/api/items/${item.id}/torrents`, { magnet, replace: true });
+  try {
+    await api('POST', `/api/items/${item.id}/torrents`, { magnet, replace: true });
+  } catch (err) {
+    // (not added - a magnet that isn't one, the torrent engine busy: back to the choices, saying why)
+    if (wrap.isConnected) watchChoice(wrap, { reason: `That magnet couldn't be added: ${err.message}` });
+    return;
+  }
   S.status.torrents = { ...(S.status.torrents || {}), count: (S.status.torrents?.count || 0) + 1 };
   renderNavButtons();
   for (let n = 0; n < 40 && wrap.isConnected; n++) {
@@ -5361,15 +5433,34 @@ async function playScraped(wrap, opts = {}) {
   if (!videoSites(item).length) { watchChoice(wrap, { reason: 'Add your own site in Settings → Your own sites first.' }); return; }
   const what = whatLabel(wrap);
   watchBody(wrap, `<div class="center"><div class="spinner"></div><h2>Finding ${esc(what)}…</h2>
-    <p class="muted small">On your own sites, one after another until one plays.</p></div>`);
+    <p class="muted small">On your own sites${opts.site ? '' : ', all at once'}.</p>
+    <p class="muted small finding-note" aria-live="polite"></p></div>`);
   wrap.st.scrapeRun = (wrap.st.scrapeRun || 0) + 1;
   const run = wrap.st.scrapeRun;
+  const runId = `${Date.now()}-${run}`;
+  // (what it's doing and for how long, while it looks; closing the window calls it off)
+  const started = Date.now();
+  const note = $('.finding-note', wrap);
+  const tick = setInterval(async () => {
+    if (!note || !note.isConnected || run !== wrap.st.scrapeRun) { clearInterval(tick); return; }
+    try {
+      const f = await api('GET', '/api/finding');
+      if (note.isConnected) note.textContent = `${Math.round((Date.now() - started) / 1000)} s · ${f.note || 'looking…'}`;
+    } catch { /* fine */ }
+  }, 1000);
+  let searching = true;
+  wrap.onClose = () => {
+    clearInterval(tick);
+    if (searching) api('POST', `/api/items/${item.id}/scraped/cancel`, { run: runId }).catch(() => {});
+  };
   let res;
   try {
     res = await api('POST', `/api/items/${item.id}/scraped`, {
       site: opts.site || '', season: wrap.st.ep.season, episode: wrap.st.ep.episode, entry: opts.entry || '',
-      open: opts.browser ? 'browser' : '', from_start: !!opts.fromStart, run: `${Date.now()}-${run}` });
-  } catch (e) { if (run === wrap.st.scrapeRun) { closeModal(wrap); fail(e); } return; }
+      open: opts.browser ? 'browser' : '', from_start: !!opts.fromStart, run: runId });
+  } catch (e) { searching = false; clearInterval(tick); if (run === wrap.st.scrapeRun && wrap.isConnected) { closeModal(wrap); fail(e); } return; }
+  searching = false;
+  clearInterval(tick);
   if (!wrap.isConnected || run !== wrap.st.scrapeRun || res.superseded) return;
   if (!res.ok && res.choices) { pickSiteTitle(wrap, res.choices, opts); return; }
   if (!res.ok) {
@@ -5547,7 +5638,11 @@ function pickSiteTitle(wrap, ch, opts = {}) {
   body.addEventListener('click', (e) => {
     const pick = e.target.closest('[data-pick]');
     if (pick) playScraped(wrap, { ...opts, site: ch.site, entry: ch.choices[Number(pick.dataset.pick)].url });
-    else if (e.target.closest('[data-x="none"]')) { closeModal(wrap); toast('Right-click the episode → Relink to give its page yourself'); }
+    else if (e.target.closest('[data-x="none"]')) {
+      // (none of them: found by hand on that site - the page you find is kept as the title there)
+      closeModal(wrap);
+      openPicker(item, { season: wrap.st.ep?.season, episode: wrap.st.ep?.episode, site: ch.site, ask: true });
+    }
   });
 }
 
@@ -5683,12 +5778,30 @@ async function drawOnlineLinks(wrap) {
       <button class="btn btn-grey btn-sm" data-ol="link-all" title="Match every ${isSeries(item) ? 'episode' : 'film'} on your site now, without watching - kept after the app closes">${linked ? '↻ Relink all' : '🔗 Link all'}</button>
       ${linked ? `<label class="check-line"><input type="checkbox" data-ol="keep" ${d.keep ? 'checked' : ''}> Keep site connected</label>` : ''}
       <button class="btn btn-grey btn-sm" data-ol="pick" title="Open ${isSeries(item) ? 'an episode' : 'it'} in the built-in browser, play it there, and pick the right video - the app connects it and learns the site">🔎 Find it myself</button>
+      ${simpleMode() && linked ? '<button class="btn btn-ghost btn-sm" data-t="clear-links" title="Forget the titles and episodes found on your sites">Delete connections</button>' : ''}
     </div>
     <div class="muted small ol-status">${lk.running ? `<span class="spin-dot"></span> Linking on ${esc(lk.site)}: ${lk.done} of ${lk.total}…`
       : lk.error ? `Couldn't link on ${esc(lk.site)}: ${esc(lk.error)}`
-        : linked ? `${linked} ${isSeries(item) ? `episode${linked === 1 ? '' : 's'}` : ''} linked${isSeries(item) ? '' : ''} - right-click an episode to see or change its link.` : ''}</div>`;
+        : linked ? `${linked} ${isSeries(item) ? `episode${linked === 1 ? '' : 's'}` : ''} linked${isSeries(item) ? '' : ''} - right-click an episode to see or change its link.` : ''}</div>
+    ${titleChecks(d)}`;
   if (lk.running) { clearTimeout(wrap.olTimer); wrap.olTimer = setTimeout(() => { if (wrap.isConnected) { drawOnlineLinks(wrap); drawEpisodes(wrap); } }, 2500); }
   if (lk.choices && lk.choices.choices?.length && !lk.asked) { lk.asked = true; }
+}
+
+// The title found on each of your sites, until you've said it's the right one (or chosen it): its
+// name, with Yes and Change - the "Is this the right one?" asked when it first played, kept here.
+function titleChecks(d) {
+  const rows = Object.entries(d.titles || {}).map(([sid, t]) => {
+    const site = d.sites.find((x) => x.id === sid);
+    const entry = Object.values(t.entries || {})[0];
+    if (!site || !entry || entry.pinned || entry.confirmed) return '';
+    const other = (t.others || []).find((o) => o.url === entry.url);
+    const year = other?.year && !String(entry.name).includes(String(other.year)) ? ` (${other.year})` : '';
+    return `<div class="ol-check">On ${esc(site.name)}: <b>${esc(entry.name)}${esc(year)}</b> - the right one?
+      <button class="btn btn-ghost btn-sm" data-ol="title-yes" data-site="${esc(sid)}">Yes</button>
+      <button class="btn btn-ghost btn-sm" data-ol="title-change" data-site="${esc(sid)}">Change</button></div>`;
+  }).join('');
+  return rows ? `<div class="ol-checks">${rows}</div>` : '';
 }
 
 async function onlineLinksClick(wrap, e) {
@@ -5696,6 +5809,21 @@ async function onlineLinksClick(wrap, e) {
   if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return false;
   const item = findItem(wrap.dataset.itemId);
   const a = el.dataset.ol;
+  if (a === 'title-yes') {
+    try {
+      await api('POST', `/api/items/${item.id}/site-title`, { site: el.dataset.site, season: item.source === 'tmdb' ? item.progress.season : '' });
+      toast('Remembered');
+      drawOnlineLinks(wrap);
+    } catch (err) { fail(err); }
+    return true;
+  }
+  if (a === 'title-change') {
+    const t = (wrap.st.links?.titles || {})[el.dataset.site] || {};
+    const entry = Object.values(t.entries || {})[0] || {};
+    const site = (wrap.st.links?.sites || []).find((x) => x.id === el.dataset.site) || {};
+    chooseSiteTitle(item, { site: site.id, site_name: site.name, url: entry.url, choices: t.others || [] }, null);
+    return true;
+  }
   if (a === 'link-all') openRelink(wrap, item, null);
   else if (a === 'pick') openPicker(item, { wrap });
   else if (a === 'forget') {
@@ -6088,8 +6216,8 @@ function drawServices(wrap) {
   box.innerHTML = wrap.svc.length ? wrap.svc.map((x, i) => `<div class="svc-row ${x.on ? '' : 'off'}" data-i="${i}">
       <label class="svc-on" title="Use it"><input type="checkbox" class="svc-on-box" ${x.on ? 'checked' : ''}></label>
       <div class="svc-main">
-        <div class="svc-line"><input class="input svc-name" value="${esc(x.name)}" placeholder="Name">
-          <input class="input svc-url" value="${esc(x.url)}" placeholder="https://site/search?q={title}" spellcheck="false"></div>
+        <div class="svc-line"><input class="input svc-name" aria-label="Name" value="${esc(x.name)}" placeholder="Name">
+          <input class="input svc-url" aria-label="Search link" value="${esc(x.url)}" placeholder="https://site/search?q={title}" spellcheck="false"></div>
         <div class="svc-line small">${kinds.map(([k, l]) => `<label class="svc-chip"><input type="checkbox" class="svc-type" value="${k}" ${x.types.includes(k) ? 'checked' : ''}>${l}</label>`).join('')}
           <label class="svc-chip check" title="When it's used: only when TMDB or your AI says it has the title in your country, or every time">Check
             <select class="svc-mode">${[['tmdb', 'TMDB'], ['ai', 'AI'], ['off', 'No check']].map(([v, l]) => `<option value="${v}" ${svcMode(x) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
@@ -6173,8 +6301,8 @@ function drawSites(wrap) {
   box.innerHTML = wrap.sites.length ? wrap.sites.map((x, i) => `<div class="site-row ${x.on ? '' : 'off'}" data-i="${i}">
       <label class="svc-on" title="Use it"><input type="checkbox" class="site-on" ${x.on ? 'checked' : ''}></label>
       <div class="svc-main">
-        <div class="svc-line"><input class="input site-name" value="${esc(x.name)}" placeholder="Name">
-          <input class="input site-url" value="${esc(x.url)}" placeholder="https://yoursite/search?q={title}" spellcheck="false"></div>
+        <div class="svc-line"><input class="input site-name" aria-label="Name" value="${esc(x.name)}" placeholder="Name">
+          <input class="input site-url" aria-label="Search link" value="${esc(x.url)}" placeholder="https://yoursite/search?q={title}" spellcheck="false"></div>
         <div class="svc-line small">${[['anime', 'Anime'], ['tv', 'TV shows'], ['movie', 'Movies']].map(([k, l]) => `<label class="svc-chip"><input type="checkbox" class="site-type" value="${k}" ${(x.types || ['anime']).includes(k) ? 'checked' : ''}>${l}</label>`).join('')}</div>
         <div class="site-test-out small"></div></div>
       <div class="svc-tools">
@@ -6225,8 +6353,8 @@ function drawVideoSites(wrap) {
   box.innerHTML = wrap.vsites.length ? wrap.vsites.map((x, i) => `<div class="site-row ${x.on ? '' : 'off'}" data-i="${i}">
       <label class="svc-on" title="Use it"><input type="checkbox" class="vsite-on" ${x.on ? 'checked' : ''}></label>
       <div class="svc-main">
-        <div class="svc-line"><input class="input vsite-name" value="${esc(x.name)}" placeholder="Name">
-          <input class="input vsite-url" value="${esc(x.url)}" placeholder="https://yoursite/search?q={title}" spellcheck="false"></div>
+        <div class="svc-line"><input class="input vsite-name" aria-label="Name" value="${esc(x.name)}" placeholder="Name">
+          <input class="input vsite-url" aria-label="Search link" value="${esc(x.url)}" placeholder="https://yoursite/search?q={title}" spellcheck="false"></div>
         <div class="svc-line small">${[['anime', 'Anime'], ['tv', 'TV shows'], ['movie', 'Movies']].map(([k, l]) => `<label class="svc-chip"><input type="checkbox" class="vsite-type" value="${k}" ${(x.types || []).includes(k) ? 'checked' : ''}>${l}</label>`).join('')}
           <label class="svc-chip check" title="Where it plays">Opens in
             <select class="vsite-open">${[['player', 'the player'], ['browser', 'a browser window']].map(([v, l]) => `<option value="${v}" ${(x.open || 'player') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
@@ -6467,11 +6595,17 @@ function openCropper(file) {
   });
 }
 
+// A window that's open already (or on its way) isn't opened twice by a second click.
+const opening = new Set();
+const isOpen = (cls) => !!$(`#modal-root .${cls}`);
+
 async function openSettings(focus = '') {
+  if (opening.has('settings') || isOpen('settings-modal')) return;
   // On a phone or narrow window the setup guide would cover Settings: it shrinks to its tab.
   if (S.guide && !S.guide.min && innerWidth < 900) { S.guide.min = true; drawGuideBox(); }
   let data;
-  try { data = await api('GET', '/api/settings'); } catch (e) { fail(e); return; }
+  opening.add('settings');
+  try { data = await api('GET', '/api/settings'); } catch (e) { fail(e); return; } finally { opening.delete('settings'); }
   const s = data.settings;
   const mac = data.status.platform === 'darwin';
   const sync = data.status.sync || {};
@@ -6554,7 +6688,7 @@ async function openSettings(focus = '') {
     <div class="theme-pick">${THEMES.map(([v, l, a, b]) => `<button type="button" class="theme-chip ${(s.theme || 'violet') === v ? 'on' : ''}" data-s="theme" data-theme="${v}">
       <i style="background:linear-gradient(135deg, ${a}, ${b})"></i>${l}</button>`).join('')}</div>
     <input type="hidden" name="theme" value="${esc(s.theme || 'violet')}">
-    <label class="check-row sound-row" title="Sounds"><input type="checkbox" name="sounds" ${s.sounds !== false ? 'checked' : ''}> <span aria-label="Sounds">🔊</span></label>`)}
+    <label class="check-row sound-row" title="Sounds"><input type="checkbox" name="sounds" ${s.sounds !== false ? 'checked' : ''}> <span aria-hidden="true">🔊</span> Sounds</label>`)}
     ${card('party', 'Watch together', `
     <label class="field"><span>Your name</span>
       <input class="input" name="party_name" value="${esc(s.party_name)}" placeholder="e.g. Ali"></label>
@@ -7120,11 +7254,16 @@ async function pickWindow(job) {
     if (!b || busy) return;
     busy = true;
     b.disabled = true;
+    const was = b.textContent;
     b.textContent = 'Checking it plays…';
     try {
       const r = await api('POST', `/api/pick/${job}/use`, { n: Number(b.dataset.n) });
       box.innerHTML = `<h2>Connected ✓</h2><p class="muted">On ${esc(r.site)}${r.quality ? ` (${esc(r.quality)})` : ''}. You can close this window.</p>`;
-    } catch (err) { busy = false; fail(err); }
+    } catch (err) {
+      busy = false;
+      if (b.isConnected) { b.disabled = false; b.textContent = was; }       // (it can be tried again, or another one)
+      fail(err);
+    }
   });
   draw();
 }

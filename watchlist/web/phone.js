@@ -551,7 +551,14 @@ function showUnreachable() {
   const retry = async () => {
     try {
       const res = await fetch('/api/ping', { cache: 'no-store' });
-      if (res.ok) { clearInterval(awayTimer); el.remove(); location.reload(); return; }
+      if (res.ok) {
+        clearInterval(awayTimer);
+        el.remove();
+        api.misses = 0;
+        // (a video playing goes on where it is; anything else is drawn again, as it may have changed)
+        if (!(typeof WP !== 'undefined' && WP.s)) location.reload();
+        return;
+      }
     } catch { /* still not there */ }
     el.querySelector('#away-note').textContent = `Not yet (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}) - trying again every 10 seconds.`;
   };
@@ -731,7 +738,8 @@ async function drawPhoneCard(wrap) {
     e.preventDefault();
     try {
       if (b.dataset.ph === 'copy') {
-        try { await navigator.clipboard.writeText(b.dataset.url); b.textContent = 'Copied ✓'; } catch { prompt('Copy this address:', b.dataset.url); }
+        if (await copyText(b.dataset.url)) b.textContent = 'Copied ✓';
+        else toast(`The address: ${b.dataset.url}`);
       } else if (b.dataset.ph === 'port') {
         await save({ phone_port: Number($('#ph-port', wrap).value) });
       } else if (b.dataset.ph === 'remove') {

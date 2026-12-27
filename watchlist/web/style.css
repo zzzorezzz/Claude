@@ -230,7 +230,7 @@ body.dragging .folder-chip[data-drop] { border-style: dashed; border-color: #868
   background: linear-gradient(to top, rgba(0,0,0,.95) 30%, transparent);
   opacity: 0; transform: translateY(8px); transition: opacity .2s, transform .2s;
 }
-.card:hover .card-info, .card:focus-visible .card-info { opacity: 1; transform: none; }
+.card:hover .card-info, .card:focus-visible .card-info, .card:focus-within .card-info { opacity: 1; transform: none; }
 .card-buttons { display: flex; gap: 6px; margin-bottom: 8px; }
 .cb {
   width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; padding: 0;
@@ -325,7 +325,7 @@ body.dragging .folder-chip[data-drop] { border-style: dashed; border-color: #868
 }
 .ep:hover { background: #22283d; }
 .ep.current { background: var(--line); }
-.ep.watched { opacity: .55; }
+.ep.watched { opacity: .7; }
 .ep-num { font-size: 22px; color: #d2d2d2; text-align: center; }
 .ep-thumb { width: 130px; aspect-ratio: 16 / 9; border-radius: 10px; object-fit: cover; background: #232940; display: grid; place-items: center; color: #4c5677; font-size: 26px; }
 .ep-thumb.broken { visibility: hidden; }
@@ -339,7 +339,16 @@ body.dragging .folder-chip[data-drop] { border-style: dashed; border-color: #868
 .tag-pc { background: transparent; color: var(--green); border: 1px solid var(--green); }
 .tag-done { background: transparent; color: var(--muted); }
 .ep-set { opacity: 0; font-size: 12px; background: none; border: 1px solid #4c5677; border-radius: 3px; padding: 2px 6px; color: #c5cbdc; }
-.ep:hover .ep-set { opacity: 1; }
+.ep:hover .ep-set, .ep-set:focus-visible, .ep:focus-within .ep-set { opacity: 1; }
+.ep:focus-visible { outline: 2px solid var(--accent, #7c5cff); outline-offset: -2px; }
+/* A phone's width: an episode's tags go under its name, not over it; "Set as next" is in its ⋯ menu */
+@media (max-width: 600px) {
+  .ep { grid-template-columns: 30px minmax(0, 1fr) auto; }
+  .ep .ep-thumb { display: none; }
+  .ep-tags { flex-wrap: wrap; justify-content: flex-end; }
+  .ep .tag { white-space: normal; }
+  body.touch .ep .ep-set { display: none; }
+}
 .ep.compact { grid-template-columns: 34px minmax(0, 1fr) auto; padding: 10px 12px; }
 
 /* watch dialog */
@@ -420,6 +429,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-
 /* An episode not out yet (a show still airing): greyed, with the day it airs */
 .ep.unaired { opacity: .45; cursor: default; }
 .ep.unaired .ep-thumb { filter: grayscale(1); }
+.ol-checks { margin-top: 8px; display: grid; gap: 6px; }
+.ol-check { font-size: 13px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .tag-soon { background: rgba(255,255,255,.08); color: var(--muted, #9aa0aa); border: 1px dashed rgba(255,255,255,.25); }
 /* Latest episodes on Home: which episode and when, over its show's poster */
 .badge-latest { position: absolute; top: 6px; left: 6px; right: 6px; z-index: 2; font-size: 10px; font-weight: 800; letter-spacing: .04em;
@@ -1781,6 +1792,7 @@ body.pick-window #nav, body.pick-window #view, body.pick-window #party-dock { di
 /* ---------- On a phone over the network (Use on your phone): the bar, touch, sheets ---------- */
 body.remote .desktop-only { display: none !important; }
 .ep-more { display: none; }
+.ep-more:focus-visible, .ep:focus-within .ep-more { display: inline-grid; place-items: center; }
 body.touch .ep-more { display: inline-grid; place-items: center; width: 44px; height: 44px; margin: -8px -8px -8px 0;
   border: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 22px; line-height: 1; }
 body.touch .card, body.touch .card img { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -1987,3 +1999,6 @@ body.wp-open #toasts { z-index: 2700; }
 .device-dl span { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .device-dl small { color: var(--muted); font-size: 13px; }
 .device-dl i { font-style: normal; font-size: 24px; color: var(--muted); }
+
+/* the window before your list arrives */
+.boot-note { padding: 18vh 16px; }

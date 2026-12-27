@@ -2149,7 +2149,7 @@ class App:
                 if before:
                     entries[:0] = [queued(p) for p in before]
                     patch["first"] = len(before)
-            if first_key:
+            if first_key and not first_key.startswith("0:"):      # (a special doesn't move where you are)
                 patch["progress"] = {"season": int(first_key.split(":")[0]),
                                      "episode": int(first_key.split(":")[1])}
         else:
@@ -3241,8 +3241,8 @@ class App:
         result = {"ok": True, "site": site["name"], "site_id": site["id"], "entry": found["entry"], "page": found["page"],
                   "key": key, "track": (found.get("stream") or {}).get("kind") or "sub", "stream": found.get("stream")}
         patch = {"last_played": time.time()}
-        if series:
-            patch["progress"] = {"season": max(1, season), "episode": episode}
+        if series and season:                # (a special - season 0 - doesn't move where you are in the show)
+            patch["progress"] = {"season": season, "episode": episode}
         browser = body.get("open") == "browser" or site.get("open") == "browser"
         if not found["url"] or browser:
             self.open_link(found["page"])
@@ -4311,6 +4311,8 @@ class Handler(BaseHTTPRequestHandler):
         ("DELETE", r"/api/video-sites/teach/(\w+)", "teach_stop"),
         ("POST", r"/api/video-sites/diagnose", "diagnose_video_site"),
         ("POST", r"/api/items/(\w+)/scraped", "play_scraped"),
+        ("POST", r"/api/items/(\w+)/scraped/cancel", "scraped_cancel"),
+        ("GET", r"/api/finding", "finding"),
         ("POST", r"/api/items/(\w+)/site-title", "confirm_title"),
         ("POST", r"/api/items/(\w+)/scraped/unlink", "scraped_unlink"),
         ("GET", r"/api/items/(\w+)/online/links", "online_links"),
@@ -5816,6 +5818,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_play_scraped(self, body, item_id):
         return self.app.play_scraped(self.app.item(item_id), body)
+
+    def api_scraped_cancel(self, body, item_id):
+        """The "Finding..." window closed: what it was finding doesn't open when it's found."""
+        run = str(body.get("run") or "")
+        with self.app._lock:
+            if run and self.app._scrape_runs.get(item_id) == run:
+                self.app._scrape_runs[item_id] = f"cancelled:{run}"
+        return {"ok": True}
+
+    def api_finding(self, body):
+        """What the finder is doing now (shown under "Finding..."): its last step, in a few words."""
+        log = list(self.app.scraper.log[-1:])
+        note = re.sub(r"https?://\S+", "", log[0]).strip(" .:-") if log else ""
+        return {"note": note[:110]}
 
     def api_scraped_unlink(self, body, item_id):
         return self.app.scraped_unlink(self.app.item(item_id), body)
