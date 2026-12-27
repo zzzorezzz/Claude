@@ -582,6 +582,7 @@ class CleanOldTest(unittest.TestCase):
         self.t.keep = {"kept": True}
         self.deleted = []
         self.t.delete_file = lambda h, i: self.deleted.append((h, i))
+        self.t.delete_files = lambda h, indexes: self.deleted.extend((h, i) for i in indexes)   # (a torrent's together)
 
     def test_only_files_older_than_12_hours_and_not_kept(self):
         now = time.time()

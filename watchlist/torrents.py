@@ -1460,11 +1460,13 @@ class Torrents:
         session = self.app.player.session
         if session and not session.ended:
             paths |= {e["path"] for e in session.entries}
-        for web in list(getattr(self.app, "web_sessions", {}).values()):
+        sessions = getattr(self.app, "web_sessions", None)
+        for web in list(sessions.values()) if isinstance(sessions, dict) else []:
             if not getattr(web, "ended", False):
                 paths |= {e.get("path") for e in getattr(web, "entries", []) if e.get("path")}
-        for job in list(getattr(getattr(self.app, "web_jobs", None), "by_device", {}).values()):
-            if getattr(job, "source", None):
+        jobs = getattr(getattr(self.app, "web_jobs", None), "by_device", None)
+        for job in list(jobs.values()) if isinstance(jobs, dict) else []:
+            if isinstance(getattr(job, "source", None), str) and job.source:
                 paths.add(job.source)
         return paths
 
