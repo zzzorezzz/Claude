@@ -9,7 +9,9 @@ Docs: `dist/1.5/`. Tests: `tests/test_round18.py` (real-mpv ones need `WATCHLIST
 - **Airing**: `metadata._tmdb_episode`, `anilist_airing` (MAL ids only); `App._airing_loop` (45 s, then 30 min; also `forget_deleted_torrents`), `refresh_airing`, `_anilist_patch`, `latest()` -> `/api/latest`; UI `episodeOut`, `.ep.unaired`, `drawLatest`.
 - **Store**: `update()` positions are per key (None = finished -> `{"done": True, "at"}` tombstone, hidden by `_view`); callers send only the key they change. `_take_mirror` at start / use_file; write-back when the cloud copy lacks ours.
 - **Security**: no UPnP/NAT-PMP anywhere (party direct = LAN only, torrents `enable_upnp` False); `remote._usable` private + Tailscale only; phone can't move an AI key to another URL; `ai_custom` http only for localhost; subtitles http(s) only.
-- Reviewed by an independent agent: 6 findings + 4 small ones, all fixed (see the dist report).
+- **Late 1.5** (after live checks): `_web_started` waits 25 s then (False) - play_scraped `session.stop()`s it and tries the next server (`starting` stays True on False); `seg_max_retry` removed (AnikotoTV's CDN 429s: mpv hammered ~4000 requests/100 s). Miruro subs: ASS at `.../a/*.jpeg` (octet-stream) - `webtools.disguised_sub` -> `opts["pictures"]` (request-time Fetch/XHR or non-picture answer, max 40, never in `subs`/videos) -> `scrape.site_subtitles(pictures=)` peeks 1 KB (`_peek_sub`). `watch_by_id` site pref (learned only when `_watch_shape` finds the page). `subtitle_tracks`: 12 readers, 6 per kind, "X 2" / "X (VTT)".
+- Live 2026-12-27: Bingr (bingr.one: no DNS) and ShuttleTV (connection refused) are down. AnikotoTV's CDN gives 429s on and off (1.4.1 too).
+- Reviewed twice by independent agents: 10 + 4 findings, all fixed (see the dist report).
 
 ## Round 1.4.1 (2026-11-17): the right season and episode, "Is this the right one?", site order
 
