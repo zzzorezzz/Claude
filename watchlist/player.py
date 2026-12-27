@@ -251,7 +251,6 @@ class Session:
         self._between, self._held, self._opened_at = False, {}, 0.0
         self.loaded = False          # the current entry's file is open (its extra tracks can be added)
         self.connected, self.error, self.ended = False, "", False
-        self.played = False          # something has played (the first episode isn't still opening)
         self.done = set()
         self.proc = None
         self._last_save = 0.0
@@ -270,10 +269,7 @@ class Session:
                "--title=${media-title} - Watch Anything",
                # Video sites' chunks can be named like pictures (.image, .jpg...): newer FFmpeg
                # (the Mac's) turns those down unless told not to.
-               "--demuxer-lavf-o-append=extension_picky=0",
-               # (a piece of a site's video that fails is asked for again, not skipped - skipping
-               # them all looks like the episode's end)
-               "--demuxer-lavf-o-append=seg_max_retry=3"]
+               "--demuxer-lavf-o-append=extension_picky=0"]
         if self.audio_langs:
             cmd.append(f"--alang={self.audio_langs}")
         cmd += self.extra_args
@@ -349,7 +345,7 @@ class Session:
                     if name in ("time-pos", "duration") and data is not None and self._between:
                         self._held[name] = float(data)      # (the next file's: not this entry's)
                     elif name == "time-pos" and data is not None:
-                        self.pos, self.pos_at, self.played = float(data), time.monotonic(), True
+                        self.pos, self.pos_at = float(data), time.monotonic()
                         self._save()
                     elif name == "duration" and data is not None:
                         self.dur = float(data)

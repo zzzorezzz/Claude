@@ -41,7 +41,7 @@ class PlayerCommandTest(unittest.TestCase):
         self.assertIn("--keep-open=no", without)               # (the build's own test player: it ends)
         for args in (with_script, without):
             self.assertIn("--resume-playback=no", args)
-            self.assertIn("--demuxer-lavf-o-append=seg_max_retry=3", args)
+            self.assertNotIn("seg_max_retry", " ".join(args))      # (a turned-away piece isn't asked four times)
 
     def test_a_playlist_opens_its_first_episode_where_you_stopped(self):
         s = player.Session("mpv", "x", [{"path": "http://127.0.0.1:1/online/a", "key": "1:1"}], start=312, playlist=True,
@@ -188,14 +188,14 @@ class GotAgainTest(unittest.TestCase):
         self.assertIn("press S", session.send.call_args[0][0][1])
 
     def test_the_first_episode_not_opening_is_left_to_the_finder(self):
-        session = mock.Mock(item_id=self.item["id"], ended=False, played=False,
+        session = mock.Mock(item_id=self.item["id"], ended=False, starting=True,
                             entries=[{"key": "1:3", "label": "E3"}, {"key": "1:4"}])
         with mock.patch.object(self.app, "_online_find") as find:
             self.app._open_failed(session, "0")                     # (it tries the next server itself)
         find.assert_not_called()
 
     def test_an_episode_that_couldnt_be_opened_is_found_again_in_its_place_once(self):
-        session = mock.Mock(item_id=self.item["id"], ended=False, played=True,
+        session = mock.Mock(item_id=self.item["id"], ended=False, starting=False,
                             entries=[{"key": "1:2"}, {"key": "1:3", "label": "E3", "track": "sub"}])
         new = dict(self.found, url="https://cdn.test/again.m3u8")
         with mock.patch.object(self.app, "_online_find", return_value=(SITE, new)) as find, \

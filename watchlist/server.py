@@ -3871,21 +3871,26 @@ class App:
         return f"http://127.0.0.1:{self.torrents.port}/subs/{self.torrents.token}/{sid}.{kind if kind in ('srt', 'ass') else 'vtt'}"
 
     @staticmethod
-    def _web_started(session, wait=12):
-        """(True, "") once a video from a site plays (or is still loading after
-        `wait` seconds); (False, why) when the player closed without playing, or moved on to the
-        next episode because this one couldn't be opened."""
+    def _web_started(session, wait=25):
+        """(True, "") once a video from a site plays; (False, why) when the player closed without
+        playing, moved on to the next episode because this one couldn't be opened, or still hasn't
+        started after `wait` seconds (a server turning its pieces away - "too many requests" -
+        never starts: the next server is tried, as a person would)."""
         first = session.index
         deadline = time.time() + wait
-        while time.time() < deadline:
-            if session.index != first:
-                return False, "the site's video couldn't be opened"
-            if session.pos is not None:
-                return True, ""
-            if session.ended:
-                return False, player.why_it_stopped(session) or "the stream refused to play"
-            time.sleep(0.25)
-        return True, ""
+        session.starting = True              # (watched here: an episode not opening is this one's to handle)
+        try:
+            while time.time() < deadline:
+                if session.index != first:
+                    return False, "the site's video couldn't be opened"
+                if session.pos is not None:
+                    return True, ""
+                if session.ended:
+                    return False, player.why_it_stopped(session) or "the stream refused to play"
+                time.sleep(0.25)
+            return False, f"it didn't start in {wait} seconds"
+        finally:
+            session.starting = False
 
     def _found_again(self, item, key, entry, got):
         """A site's video found again from the same server (its address had run out): (site,
@@ -3927,8 +3932,8 @@ class App:
         """An episode from a site that couldn't be opened at all (its address had run out, the site
         turned it away): found again - once - and opened, rather than the next one in its place."""
         index = int(index)
-        if not 0 <= index < len(session.entries) or not session.played or session.ended:
-            return                         # (the first one: the finder tries its next server itself)
+        if not 0 <= index < len(session.entries) or getattr(session, "starting", False) or session.ended:
+            return                         # (the first one, still watched: the finder tries its next server itself)
         entry = session.entries[index]
         key, label = entry.get("key") or "", entry.get("label") or "That episode"
         slot = (session.item_id, key)

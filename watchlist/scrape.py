@@ -1862,15 +1862,18 @@ def subtitle_tracks(urls, headers=None, listed=()):
                              1 if x["lang"] == "en" and not x["forced"] else 2 if x["lang"] == "en" else
                              3 if x["lang"] else 4, rank[x["default"]], x["label"].lower()))
     # (a site listing forty English files: six of each kind are plenty to choose from - and
-    # numbered, so the menu doesn't say "English" forty times)
-    kept, seen = [], {}
+    # numbered, so the menu doesn't say "English" forty times; the same track as another kind of
+    # file - AnikotoTV's .ass and .vtt - named by it)
+    kept, seen, formats = [], {}, {}
     for x in good:
         kind = (x["lang"], x["forced"], x["dub"], x["label"])
         seen[kind] = seen.get(kind, 0) + 1
         if seen[kind] > 6:
             continue
         if seen[kind] > 1:
-            x["label"] = f"{x['label']} {seen[kind]}"
+            other = x["format"] not in formats[kind]
+            x["label"] = f"{x['label']} ({x['format'].upper()})" if other else f"{x['label']} {seen[kind]}"
+        formats.setdefault(kind, set()).add(x["format"])
         kept.append(x)
     return kept[:80]
 

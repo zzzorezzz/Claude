@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 from watchlist import cdp, player, server, store
@@ -131,6 +132,14 @@ def one_site(site, root):
         row["again_found_secs"] = round(time.time() - t, 1)
         row["again_started_in"] = _playing(s, 90) if res.get("ok") and s else None
         row["again_played_20s"] = _goes_on(s) if row["again_started_in"] is not None else 0
+        if row["again_started_in"] is None and not res.get("ok"):
+            row["again_error"] = str(res.get("error") or "")[:400]
+        if row["again_started_in"] is None and s:
+            # (what the player was doing instead)
+            row["again_state"] = {"ended": s.ended, "pos": s.pos, "stalled": s.stalled, "loaded": s.loaded,
+                                  "why": player.why_it_stopped(s) if s.ended else "", "index": s.index,
+                                  "host": urllib.parse.urlsplit(str((s.current() or {}).get("path") or "")).netloc,
+                                  "error": res.get("error") or ""}
     except Exception as e:  # noqa: BLE001 - told in the report
         row["why"] = f"{type(e).__name__}: {e}"[:300]
     finally:
