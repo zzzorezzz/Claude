@@ -684,13 +684,17 @@ class Torrents:
             self._save_soon()
 
     def forget_item(self, item_id):
-        for h in [h for h, r in self.records.items() if r["item_id"] == item_id]:
-            rec = self.records[h]
-            others = {o for f in rec.get("files") or [] for o in [self._owner(rec, f)[0]] if o and o != item_id}
-            if others:
-                rec["item_id"] = sorted(others)[0]     # a pack other titles still use: kept for them
-            else:
-                self.remove(h, delete_files=True)
+        gone = []
+        with self.lock:
+            for h in [h for h, r in self.records.items() if r["item_id"] == item_id]:
+                rec = self.records[h]
+                others = {o for f in rec.get("files") or [] for o in [self._owner(rec, f)[0]] if o and o != item_id}
+                if others:
+                    rec["item_id"] = sorted(others)[0]     # a pack other titles still use: kept for them
+                else:
+                    gone.append(h)
+        for h in gone:
+            self.remove(h, delete_files=True)
         self.keep.pop(item_id, None)
         self._save_soon()
 
@@ -1290,6 +1294,7 @@ class Torrents:
             # episodes is streaming (it happens once you stop).
             if any(now - at < 120 for (rh, _), at in self.reading.items() if rh == h):
                 continue
+            gone = []
             for index, at in list((rec.get("finished") or {}).items()):
                 if now - at < DELETE_AFTER:
                     continue
@@ -1302,7 +1307,9 @@ class Torrents:
                     continue                 # (kept: "Keep downloaded episodes" is ticked for the title)
                 if self.path_of(rec, f) in playing or self.stream_url(h, f["index"], f["path"]) in playing:
                     continue
-                self.delete_file(h, int(index))
+                gone.append(int(index))
+            if gone:
+                self.delete_files(h, gone)   # (together: the torrent taken out and put back once)
 
     def _note_used(self):
         """Remember when each file was last streamed (a file in use isn't old)."""
@@ -1369,16 +1376,26 @@ class Torrents:
                 if self.stream_url(h, index, f["path"]) in playing:
                     continue
                 todo.append((p, found))
+        # (a torrent's files together: it's taken out and put back once, not once a file)
+        by_torrent = {}
         for p, found in todo:
+            if found:
+                by_torrent.setdefault(found[0], []).append((p, found[1]))
+                continue
             try:
-                if found:
-                    self.delete_file(*found)
-                else:
-                    os.remove(p)
+                os.remove(p)
                 deleted += 1
-            except (OSError, TorrentError):
+            except OSError:
                 continue
             self.seen.pop(p, None)
+        for h, files in by_torrent.items():
+            try:
+                self.delete_files(h, [i for _, i in files])
+            except (OSError, TorrentError):
+                continue
+            deleted += len(files)
+            for p, _ in files:
+                self.seen.pop(p, None)
         for folder in self._folders():                          # folders left empty
             for root, dirs, names in sorted(os.walk(folder), key=lambda x: -len(x[0])):
                 if root != folder and not os.listdir(root):
@@ -1437,10 +1454,19 @@ class Torrents:
         return gone
 
     def _playing_paths(self):
+        """Every file something is playing or about to: the player here, a phone's player (its
+        episodes, sent from here or being converted for it) - none of them deleted meanwhile."""
+        paths = set()
         session = self.app.player.session
-        if not session or session.ended:
-            return set()
-        return {e["path"] for e in session.entries}
+        if session and not session.ended:
+            paths |= {e["path"] for e in session.entries}
+        for web in list(getattr(self.app, "web_sessions", {}).values()):
+            if not getattr(web, "ended", False):
+                paths |= {e.get("path") for e in getattr(web, "entries", []) if e.get("path")}
+        for job in list(getattr(getattr(self.app, "web_jobs", None), "by_device", {}).values()):
+            if getattr(job, "source", None):
+                paths.add(job.source)
+        return paths
 
     # ---- doing things by hand
 

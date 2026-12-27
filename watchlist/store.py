@@ -181,6 +181,7 @@ class Store:
         self._checked_at = 0.0
         with self._lock:
             self._load()
+            self._take_mirror()
             self._migrate()
 
     # ---- files
@@ -192,6 +193,32 @@ class Store:
             files += sorted(p for p in self.path.parent.glob(f"{self.path.stem}*.json")
                             if p != self.path)
         return files
+
+    def _rows(self):
+        """Each title's and collection's last change ({id: (modified, fields changed)}): whether
+        reading another copy brought anything in."""
+        return {k: (v.get("modified"), repr(v.get("fm"))) for store in (self._items, self._collections)
+                for k, v in store.items()} | {f"deleted:{k}": v for k, v in self._deleted.items()}
+
+    def _take_mirror(self):
+        """This computer's own copy put together with the sync folder's list (what was saved to it
+        while the folder couldn't be reached - the app closed before it was back - isn't lost),
+        and written to the folder when it brought anything in."""
+        if self.path == self.mirror or not self.mirror.exists():
+            return
+        try:
+            data = _read_quiet(self.mirror)
+        except Busy:
+            return
+        if not data:
+            return
+        before = self._rows()
+        self._merge(data)
+        if self._rows() != before and not self.blocked:
+            try:
+                self._save()
+            except OSError:
+                pass
 
     def _signature(self):
         sig = []
@@ -287,8 +314,31 @@ class Store:
             return
         self._checked_at = now
         if self._signature() != self._seen:
+            mine = self._rows()
             self._load()
             self.version += 1
+            if not self.blocked and not force and self._newer_here(mine):
+                try:
+                    self._save()
+                except OSError:
+                    pass
+
+    def _newer_here(self, before):
+        """Whether the file just read lacks something this computer had (a title, a change newer than
+        the file's): merged here, it's written back so the other computer gets it too."""
+        try:
+            data = _read_quiet(self.path)
+        except Busy:
+            return False
+        if not isinstance(data, dict):
+            return False
+        theirs = {}
+        for kind in ("items", "collections"):
+            for row in data.get(kind) if isinstance(data.get(kind), list) else []:
+                if isinstance(row, dict) and isinstance(row.get("id"), str):
+                    theirs[row["id"]] = (row.get("modified"), repr(row.get("fm")))
+        now = self._rows()
+        return any(k in now and not k.startswith("deleted:") and theirs.get(k) != now[k] for k in before)
 
     def _save(self):
         self._check(force=True)  # never overwrite what the other computer just wrote
@@ -322,6 +372,7 @@ class Store:
         with self._lock:
             self.path, self.away = Path(shared_path), None
             self._load()
+            self._take_mirror()
             self._save()
 
     def current_version(self, force=False):
@@ -335,6 +386,8 @@ class Store:
         view = copy.deepcopy(item)
         view.update(LOCAL_DEFAULTS)
         view.update(self._local.get(item["id"], {}))
+        if isinstance(view.get("positions"), dict):
+            view["positions"] = {k: v for k, v in view["positions"].items() if not (isinstance(v, dict) and v.get("done"))}
         return view
 
     def _find(self, item_id):
@@ -434,10 +487,24 @@ class Store:
                 self._local.setdefault(item_id, {}).update(copy.deepcopy(local))
                 self._save_local()
             if shared:
-                item.update(copy.deepcopy(shared))
+                shared = copy.deepcopy(shared)
+                if isinstance(shared.get("positions"), dict) and isinstance(item.get("positions"), dict):
+                    # (a place taken away - an episode finished - stays as "done", with when, so the
+                    # other computer's older place for it doesn't come back with the next sync)
+                    now = time.time()
+                    for k, v in item["positions"].items():
+                        if k not in shared["positions"]:
+                            shared["positions"][k] = v if isinstance(v, dict) and v.get("done") else {"done": True, "at": now}
+                item.update(shared)
                 self._touch(item, shared)
                 self._save()
             return self._view(item)
+
+    def deleted_ids(self):
+        """The titles (and collections) deleted - here or on the other computer."""
+        with self._lock:
+            self._check()
+            return set(self._deleted)
 
     def delete(self, item_id):
         with self._lock:

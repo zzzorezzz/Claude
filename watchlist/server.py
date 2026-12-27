@@ -460,7 +460,18 @@ class App:
                 self.refresh_airing()
             except Exception:  # noqa: BLE001 - tried again next time, whatever went wrong
                 pass
+            try:
+                self.forget_deleted_torrents()
+            except Exception:  # noqa: BLE001
+                pass
             time.sleep(30 * 60)
+
+    def forget_deleted_torrents(self):
+        """A title deleted on the other computer: its torrents here stop and go too (only one the
+        list says was deleted - never one it just can't see, a sync folder away for a moment)."""
+        gone = self.store.deleted_ids()
+        for item_id in {r.get("item_id") for r in list(self.torrents.records.values())} & gone:
+            self.torrents.forget_item(item_id)
 
     @staticmethod
     def _air_time(ep):
@@ -1869,7 +1880,7 @@ class App:
             if item["source"] in ("tmdb", "mal") and time.time() - item.get("updated", 0) > REFRESH_AFTER:
                 try:
                     self.refresh_metadata(item)
-                except (metadata.MetadataError, KeyError):
+                except Exception:  # noqa: BLE001 - one title's trouble (the list busy, a site down) isn't the others'
                     pass
                 time.sleep(1)
 

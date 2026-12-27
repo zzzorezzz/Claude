@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 
-SAVE_EVERY = 15        # seconds between saving your place while watching
+SAVE_EVERY = 45        # seconds between saving your place while watching (and at every pause and stop)
 RESUME_FROM = 30       # don't bother resuming in the first 30 seconds
 
 

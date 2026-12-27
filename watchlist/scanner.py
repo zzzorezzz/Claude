@@ -130,6 +130,8 @@ def scan_folder(folder):
     videos, subs = [], []
     count = 0
     for dirpath, dirnames, filenames in os.walk(root):
+        if count > MAX_FILES:
+            break                        # (a whole drive chosen as a folder: not walked to its end)
         dirnames[:] = [d for d in dirnames
                        if not d.startswith(".") and d.lower() not in SKIP_DIRS]
         for name in filenames:
