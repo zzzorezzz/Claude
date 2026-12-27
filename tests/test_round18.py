@@ -187,6 +187,14 @@ class GotAgainTest(unittest.TestCase):
         self.app._early_end(session, "60")
         self.assertIn("press S", session.send.call_args[0][0][1])
 
+    def test_a_video_that_hasnt_started_isnt_taken_for_playing_and_stays_the_finders(self):
+        session = mock.Mock(index=0, pos=None, ended=False)
+        self.assertEqual(self.app._web_started(session, wait=0.3), (False, "it didn't start in 0.3 seconds"))
+        self.assertTrue(session.starting)           # (closed and replaced by the next server: not found again alongside)
+        session.pos = 3.0
+        self.assertEqual(self.app._web_started(session, wait=0.3), (True, ""))
+        self.assertFalse(session.starting)
+
     def test_the_first_episode_not_opening_is_left_to_the_finder(self):
         session = mock.Mock(item_id=self.item["id"], ended=False, starting=True,
                             entries=[{"key": "1:3", "label": "E3"}, {"key": "1:4"}])
@@ -279,8 +287,20 @@ class FinderTest(unittest.TestCase):
             again = s._episode_on(site, other, dict(entry, url="https://tv.test/title/tv/60059"),
                                   1, 1, 2, None)[0]                      # (another title: its page isn't read)
         self.assertEqual(first, "https://tv.test/watch/1396/1/3")
+        self.assertEqual(s.memory["_sites"][site["url"]]["watch_by_id"], {"tv": 0})
         self.assertEqual(read.call_count, 1)
         self.assertEqual(again, "https://tv.test/watch/60059/1/2")
+
+    def test_a_watch_page_only_guessed_isnt_learned_for_the_site(self):
+        s = scrape.Scraper(tempfile.mkdtemp())
+        site = dict(SITE, url="https://tv.test/search?q={title}")
+        item = {"id": "i", "title": "Show", "format": "series", "type": "tv", "source": "tmdb", "source_id": "tv/1396"}
+        entry = {"url": "https://tv.test/title/tv/1396", "name": "Show", "score": 100}
+        index = {"eps": [], "final": entry["url"], "itself": False, "cached": False}
+        with mock.patch.object(s, "_episode_index", return_value=index), \
+                mock.patch.object(scrape, "_page_title", return_value=False):       # (nothing answered: a guess)
+            self.assertTrue(s._episode_on(site, item, entry, 1, 1, 3, None)[0])
+        self.assertNotIn("watch_by_id", (s.memory.get("_sites") or {}).get(site["url"]) or {})
 
     def test_forty_files_in_one_language_are_six_to_choose_from_numbered(self):
         listed = [{"url": f"https://subs.test/{n}.srt", "label": "English", "lang": "en"} for n in range(40)]
@@ -295,14 +315,27 @@ class FinderTest(unittest.TestCase):
         self.assertFalse(webtools.disguised_sub(ass, "image/jpeg", []))                    # (a real picture)
         self.assertFalse(webtools.disguised_sub("https://cdn.test/a/x.js", "application/octet-stream", []))
         self.assertFalse(webtools.disguised_sub(ass, "application/octet-stream", [ass]))
-        many = [f"https://cdn.test/a/{n}.jpeg" for n in range(8)]
-        self.assertFalse(webtools.disguised_sub(ass, "application/octet-stream", many))   # (a few at most)
+        self.assertTrue(webtools.disguised_sub(ass, "script", []))                         # (asked for by a script)
+        many = [f"https://cdn.test/seg-{n}.jpg" for n in range(40)]
+        self.assertFalse(webtools.disguised_sub(ass, "application/octet-stream", many))   # (a few dozen at most)
         files = {ass: "[Script Info]\nTitle: Episode 3\n\n[Events]\n" + "".join(
                      f"Dialogue: 0,0:00:{n:02d}.00,0:00:{n:02d}.90,Default,,0,0,0,,Line {n} is said here\n" for n in range(40)),
                  "https://cdn.test/a/4ab6.jpeg": "WEBVTT\n\n1\n00:00:00.000 --> 00:00:05.000\n/a/6f68.jpeg#xywh=0,0,160,90\n"}
-        with mock.patch.object(scrape, "_read_sub", side_effect=lambda u, h: files.get(u, "")):
-            got = scrape.subtitle_tracks(list(files), None)
+        pieces = [f"https://cdn.test/seg-{n}.jpg" for n in range(20)]           # (a video's pieces named so)
+        with mock.patch.object(scrape, "_read_sub", side_effect=lambda u, h: files.get(u, "")) as read, \
+                mock.patch.object(scrape, "_peek_sub", side_effect=lambda u, h: u in files) as peek, \
+                mock.patch.object(scrape, "fetch", side_effect=scrape.ScrapeError("no page")):
+            got = scrape.site_subtitles([], None, pictures=pieces + list(files))
         self.assertEqual([(x["url"], x["format"], x["lang"]) for x in got], [(ass, "ass", "en")])   # (not the thumbnails)
+        self.assertEqual(peek.call_count, 22)
+        self.assertEqual(sorted(c.args[0] for c in read.call_args_list), sorted(files))           # (only those read whole)
+
+    def test_a_file_named_as_a_picture_is_peeked_at_for_subtitles(self):
+        for head, yes in ((b"[Script Info]\nTitle: x", True), (b"\xef\xbb\xbfWEBVTT\n\n", True), (b"1\r\n00:00:01,000 --> ", True),
+                          (b"\xff\xd8\xff\xe0JFIF", False), (b"G@\x11\x10\x00", False)):
+            with mock.patch("urllib.request.urlopen", return_value=answer(head)) as opened:
+                self.assertEqual(scrape._peek_sub("https://cdn.test/a/1.jpeg", {"Referer": "https://site.test/"}), yes, head)
+            self.assertEqual(opened.call_args[0][0].get_header("Range"), "bytes=0-1023")
 
     def test_the_browsers_error_page_isnt_a_page(self):
         self.assertTrue(scrape._browser_error("chrome-error://chromewebdata/"))

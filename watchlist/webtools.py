@@ -755,16 +755,16 @@ def background():
 _PICTURE_NAMED = re.compile(r"\.(?:jpe?g|png|webp)$", re.I)
 
 
-def disguised_sub(url, mime, subs):
+def disguised_sub(url, mime, pictures):
     """A caption file dressed up as a picture (Miruro's ASS subtitles at ".../a/....jpeg", sent as
     application/octet-stream): an address named as a picture whose answer isn't one - or
     (`mime` "script") that a page's script asks for itself rather than showing it, known before
-    its answer comes. Kept with the subtitles (a few at most) - each is read later to tell
-    (scrape.subtitle_tracks: a real picture is nothing it can read)."""
+    its answer comes. Kept apart (`pictures`, a few dozen at most - a video's pieces can be named
+    so too), each peeked at later to tell (scrape.site_subtitles)."""
     kind = (mime or "").split(";")[0].strip().lower()
     return (kind in ("application/octet-stream", "binary/octet-stream", "text/plain", "script")
             and bool(_PICTURE_NAMED.search(urllib.parse.urlsplit(url).path))
-            and url not in subs and sum(1 for s in subs if _PICTURE_NAMED.search(urllib.parse.urlsplit(s).path)) < 8)
+            and url not in pictures and len(pictures) < 40)
 
 
 def carried(fn):
@@ -1043,8 +1043,8 @@ def _hook(opts, core):
             if url not in subs:
                 subs.append(url)
         elif catch and args.ResourceContext in (CoreWebView2WebResourceContext.Fetch, CoreWebView2WebResourceContext.XmlHttpRequest) \
-                and disguised_sub(url, "script", opts.get("subs") or []):
-            opts.setdefault("subs", []).append(url)
+                and disguised_sub(url, "script", opts.setdefault("pictures", [])):
+            opts["pictures"].append(url)
 
     core.WebResourceRequested += on_request
     if catch:
@@ -1057,13 +1057,14 @@ def _hook(opts, core):
                 h = args.Request.Headers
                 catch(str(args.Request.Uri), {"Referer": header(h, "Referer"), "Origin": header(h, "Origin"),
                                               "User-Agent": header(h, "User-Agent"), "Cookie": header(h, "Cookie")})
-            elif "text/vtt" in kind or "subrip" in kind or "x-ass" in kind or "x-ssa" in kind \
-                    or disguised_sub(str(args.Request.Uri), kind, opts.get("subs") or []):
+            elif "text/vtt" in kind or "subrip" in kind or "x-ass" in kind or "x-ssa" in kind:
                 # Captions at an address that doesn't say so: kept as subtitles, never the video.
                 url = str(args.Request.Uri)
                 subs = opts.setdefault("subs", [])
                 if url not in subs:
                     subs.append(url)
+            elif disguised_sub(str(args.Request.Uri), kind, opts.setdefault("pictures", [])):
+                opts["pictures"].append(str(args.Request.Uri))
         core.WebResourceResponseReceived += on_response
     scripts = []
     if watch:
@@ -1340,6 +1341,7 @@ def catch_video(url, timeout=30, click=None):
                                              0 if ".m3u8" in f[0].lower() or ".mpd" in f[0].lower() else 1,
                                              after.index(f)))
             return {"url": best[0], "headers": best[1], "subs": list(opts.get("subs") or []), "videos": [f[0] for f in found],
+                    "pictures": [p for p in opts.get("pictures") or [] if p not in {f[0] for f in found}],
                     "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where"),
                     "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at"))}
         finally:

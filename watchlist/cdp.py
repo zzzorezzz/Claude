@@ -565,7 +565,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
     click = webtools.learned_click(url, click)
     if click and click.get("quick"):
         timeout = min(timeout, 15)
-    found, got, opts = [], threading.Event(), {"subs": []}
+    found, got, opts = [], threading.Event(), {"subs": [], "pictures": []}
     skip = webtools._skip()
 
     def keep(video, headers):
@@ -608,16 +608,17 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 and not re.search(r"thumbnail|\.(?:js|css|png|jpe?g|webp|svg|woff2?|gif)(?:\?|$)", u, re.I):
             if u not in opts["subs"]:
                 opts["subs"].append(u)
-        elif kind in ("Fetch", "XHR") and webtools.disguised_sub(u, "script", opts["subs"]):
-            opts["subs"].append(u)
+        elif kind in ("Fetch", "XHR") and webtools.disguised_sub(u, "script", opts["pictures"]):
+            opts["pictures"].append(u)
 
     def on_response(u, mime, headers):
         if "mpegurl" in mime or "dash+xml" in mime or (mime.startswith("video/") and mime not in ("video/mp2t", "video/iso.segment")):
             keep(u, headers)                     # (a playlist's piece isn't the video)
-        elif ("text/vtt" in mime or "subrip" in mime or "x-ass" in mime or "x-ssa" in mime
-              or webtools.disguised_sub(u, mime, opts["subs"])) and u not in opts["subs"] \
+        elif ("text/vtt" in mime or "subrip" in mime or "x-ass" in mime or "x-ssa" in mime) and u not in opts["subs"] \
                 and not u.startswith(("blob:", "data:")):
             opts["subs"].append(u)
+        elif webtools.disguised_sub(u, mime, opts["pictures"]):
+            opts["pictures"].append(u)
 
     from . import droidweb
     scripts = [*([webtools.CLEAN_JS] if webtools._clean() else []), webtools.SUBS_JS, webtools.WHERE_JS,
@@ -661,6 +662,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
             best = min(after, key=lambda f: (webtools.learned_rank(url, f[0], f[1]),
                                              0 if ".m3u8" in f[0].lower() or ".mpd" in f[0].lower() else 1, after.index(f)))
             return {"url": best[0], "headers": best[1], "subs": list(opts["subs"]), "servers": webtools.servers_of(opts, url),
+                    "pictures": [p for p in opts["pictures"] if p not in {f[0] for f in found}],
                     "listed": list(opts.get("listed") or []), "where": opts.get("where"),
                     "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at")),
                     "videos": [f[0] for f in found]}

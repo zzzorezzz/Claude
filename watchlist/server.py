@@ -3295,6 +3295,8 @@ class App:
             started, why = self._web_started(session)
             if started:
                 break
+            if not session.ended:
+                session.stop()               # (not left loading behind the next server - or a "couldn't play it")
             got = None
             if found.get("cached") and not refreshed:
                 refreshed = True             # a video found earlier whose address ran out: found again
@@ -3878,19 +3880,19 @@ class App:
         never starts: the next server is tried, as a person would)."""
         first = session.index
         deadline = time.time() + wait
-        session.starting = True              # (watched here: an episode not opening is this one's to handle)
-        try:
-            while time.time() < deadline:
-                if session.index != first:
-                    return False, "the site's video couldn't be opened"
-                if session.pos is not None:
-                    return True, ""
-                if session.ended:
-                    return False, player.why_it_stopped(session) or "the stream refused to play"
-                time.sleep(0.25)
-            return False, f"it didn't start in {wait} seconds"
-        finally:
-            session.starting = False
+        # (watched here: an episode not opening is this one's to handle - and stays so when it
+        # didn't start: that player is closed, the next server tried instead)
+        session.starting = True
+        while time.time() < deadline:
+            if session.index != first:
+                return False, "the site's video couldn't be opened"
+            if session.pos is not None:
+                session.starting = False
+                return True, ""
+            if session.ended:
+                return False, player.why_it_stopped(session) or "the stream refused to play"
+            time.sleep(0.25)
+        return False, f"it didn't start in {wait} seconds"
 
     def _found_again(self, item, key, entry, got):
         """A site's video found again from the same server (its address had run out): (site,

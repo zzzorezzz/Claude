@@ -1164,11 +1164,18 @@ def _tmdb_watch(title_url, item, season=None, episode=None, shape=None):
 
 
 def _watch_shape(title_url, item, season, episode, url):
-    """Which of _watch_shapes `url` is (None if it's none of them)."""
+    """Which of _watch_shapes `url` is - when it's a page of its own (there, and not the site's page
+    for any address it doesn't know); None for one that was only a guess (not learned)."""
     kind, tid = tmdb_id(item)
     parts = urllib.parse.urlsplit(title_url)
-    shapes = _watch_shapes(f"{parts.scheme}://{parts.netloc}", kind, tid, season, episode) if tid else []
-    return shapes.index(url) if url in shapes else None
+    origin = f"{parts.scheme}://{parts.netloc}"
+    shapes = _watch_shapes(origin, kind, tid, season, episode) if tid else []
+    if url not in shapes:
+        return None
+    title = _page_title(url)
+    if title is False or title == _page_title(origin + "/watch/0"):
+        return None
+    return shapes.index(url)
 
 
 def _watch_shapes(origin, kind, tid, season=None, episode=None):
@@ -1885,11 +1892,30 @@ def pick_subtitle(urls, headers=None):
     return tracks[0]["url"] if tracks else ""
 
 
-def site_subtitles(urls, headers=None, pages=(), listed=()):
+def _peek_sub(url, headers):
+    """Whether a file named as a picture starts as subtitles do (ASS, WebVTT, SRT, a list of them) -
+    its first kilobyte only: a real picture or a video's piece isn't read whole."""
+    req = urllib.request.Request(safe_url(url), headers={"User-Agent": (headers or {}).get("User-Agent") or UA, "Range": "bytes=0-1023",
+                                               **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin") and v}})
+    try:
+        with urllib.request.urlopen(req, timeout=6, context=metadata.ssl_context()) as r:
+            head = r.read(1024)
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+        return False
+    text = head.removeprefix(BOM).decode("utf-8", "replace").lstrip()
+    return text.startswith(("[Script Info]", "WEBVTT", "[", "{")) or bool(re.match(r"\d+\s*\n\d{1,2}:\d{2}", text))
+
+
+def site_subtitles(urls, headers=None, pages=(), listed=(), pictures=()):
     """Every subtitle track of an episode (subtitle_tracks): those its player loaded, those it was
-    told of (`listed`: [{"url", "label", "lang", "forced", "default"}]) and those its pages - the
-    episode's, the player's - name (read again here, quickly)."""
+    told of (`listed`: [{"url", "label", "lang", "forced", "default"}]), those its pages - the
+    episode's, the player's - name (read again here, quickly), and files named as pictures that
+    are really subtitles (`pictures`, webtools.disguised_sub: each peeked at first)."""
     listed = [dict(x, lang=lang_of(x.get("lang")) or lang_of(x.get("label"))) for x in listed if x.get("url")]
+    pictures = [p for p in dict.fromkeys(pictures) if p not in urls][:40]
+    if pictures:
+        with concurrent.futures.ThreadPoolExecutor(min(12, len(pictures))) as pool:
+            listed += [{"url": p} for p, yes in zip(pictures, pool.map(lambda p: _peek_sub(p, headers), pictures)) if yes]
     seen = {x["url"] for x in listed}
 
     def read(page):
@@ -3570,7 +3596,8 @@ class Scraper:
         subs_found = {}
         subs_job = threading.Thread(target=webtools.carried(lambda: subs_found.update(subs=site_subtitles(
             caught.get("subs") or [], dict(headers, Referer=headers.get("Referer") or page_url),
-            pages=(page_url, headers.get("Referer")), listed=caught.get("listed") or ()))), daemon=True)
+            pages=(page_url, headers.get("Referer")), listed=caught.get("listed") or (),
+            pictures=caught.get("pictures") or ()))), daemon=True)
         subs_job.start()
         _READS.cache = {}
         try:
