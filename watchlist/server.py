@@ -440,8 +440,125 @@ class App:
         fresh = metadata.details(s, item["type"], item["source"], item["source_id"])
         patch = {k: v for k, v in fresh.items()
                  if k not in ("source", "source_id") and v not in (None, "", [], {})}
+        # (a show's next and last episodes go when there are none: a season that's over)
+        patch.update({k: fresh[k] for k in ("next_air", "last_air") if k in fresh})
         patch["updated"] = time.time()
         return self.store.update(item["id"], patch)
+
+    # ---- shows still airing: their next and last episodes (Latest episodes, unaired greyed out)
+
+    AIRING_EVERY = 6 * 3600       # how often a show still airing is looked at again (and after each new episode)
+    AIRING = ("Returning Series", "In Production", "Planned", "Pilot", "Currently airing", "Not yet aired")
+
+    def _airing_loop(self):
+        """While the app is open: shows still airing kept current - TMDB's next and last episodes;
+        AniList's schedule for anime from MyAnimeList - every 6 hours, and soon after each new
+        episode's time."""
+        time.sleep(45)
+        while True:
+            try:
+                self.refresh_airing()
+            except Exception:  # noqa: BLE001 - tried again next time, whatever went wrong
+                pass
+            time.sleep(30 * 60)
+
+    @staticmethod
+    def _air_time(ep):
+        """When an episode ({"date"} or {"at"}) comes out, as a time (None when it isn't known)."""
+        if not ep:
+            return None
+        if ep.get("at"):
+            return float(ep["at"])
+        try:
+            # (TMDB's date is the network's own: the next morning here is when it's surely out)
+            return time.mktime(time.strptime(str(ep.get("date") or "")[:10], "%Y-%m-%d")) + 86400
+        except ValueError:
+            return None
+
+    def refresh_airing(self, now=None):
+        """Shows still airing whose next episode's time has come, or that weren't looked at for
+        6 hours: their next and last episodes found again."""
+        now = now or time.time()
+        checked = self.__dict__.setdefault("_air_checked", {})
+        due = []
+        for item in self.store.list():
+            if item["format"] != "series" or item["source"] not in ("tmdb", "mal"):
+                continue
+            if item.get("airing_status") not in self.AIRING and not item.get("next_air"):
+                continue
+            last = checked.get(item["id"], 0)
+            nxt = self._air_time(item.get("next_air"))
+            if now - last > self.AIRING_EVERY or (nxt and last < nxt <= now):
+                due.append(item)
+        anime = [i for i in due if i["source"] == "mal"]
+        for item in due:
+            if item["source"] != "tmdb":
+                continue
+            try:
+                self.refresh_metadata(item)
+            except (metadata.MetadataError, KeyError, OSError):
+                continue
+            checked[item["id"]] = now
+            time.sleep(0.4)
+        if anime:
+            got = metadata.anilist_airing([i["source_id"] for i in anime])
+            for item in anime:
+                info = got.get(str(item["source_id"]))
+                if info is None:
+                    continue
+                checked[item["id"]] = now
+                try:
+                    self.store.update(item["id"], self._anilist_patch(item, info))
+                except KeyError:
+                    pass
+
+    @staticmethod
+    def _anilist_patch(item, info):
+        """An anime's next and last episodes and how many are out, from AniList's schedule."""
+        def day(at):
+            return time.strftime("%Y-%m-%d", time.localtime(at))
+        nxt = info.get("next")
+        patch = {"next_air": None, "last_air": None, "aired": None}
+        if nxt:
+            aired = max(0, int(nxt["e"]) - 1)
+            patch["next_air"] = {"s": 1, "e": int(nxt["e"]), "at": int(nxt["at"]), "date": day(nxt["at"])}
+            if aired:
+                # (out a week before the next, as nearly every anime airs weekly)
+                at = int(nxt["at"]) - 7 * 86400
+                patch["last_air"] = {"s": 1, "e": aired, "at": at, "date": day(at)}
+            patch["aired"] = aired
+        elif info.get("status") == "FINISHED":
+            patch["aired"] = info.get("episodes") or None
+            patch["airing_status"] = "Finished airing"
+        total = info.get("episodes")
+        if total and item.get("seasons") and not (item["seasons"][0].get("episodes") or 0):
+            patch["seasons"] = [dict(item["seasons"][0], episodes=total)] + item["seasons"][1:]
+            patch["episodes_total"] = total
+        return patch
+
+    def latest(self):
+        """New and coming episodes of the shows in your list: out in the last 10 days and not
+        watched yet (newest first), then coming in the next 8 days (soonest first)."""
+        now = time.time()
+        new, soon = [], []
+        for item in self.store.list():
+            if item["format"] != "series" or item.get("listed") is False:
+                continue
+            row = {"item_id": item["id"], "title": item["title"], "poster": item.get("poster") or "", "type": item["type"]}
+            p = item.get("progress") or {}
+            last, nxt = item.get("last_air"), item.get("next_air")
+            out_at = self._air_time(last)
+            if last and out_at and now - 10 * 86400 < out_at - 86400 <= now + 86400 \
+                    and (last.get("s") or 1, last["e"]) >= (p.get("season") or 1, p.get("episode") or 1):
+                new.append(dict(row, when="new", s=last.get("s") or 1, e=last["e"], date=last.get("date") or "",
+                                at=last.get("at"), name=last.get("name") or ""))
+            in_at = self._air_time(nxt)
+            if nxt and in_at and now < in_at <= now + 8 * 86400 + 86400:
+                soon.append(dict(row, when="soon", s=nxt.get("s") or 1, e=nxt["e"], date=nxt.get("date") or "",
+                                 at=nxt.get("at"), name=nxt.get("name") or ""))
+        new.sort(key=lambda x: x["at"] or self._air_time(x) or 0, reverse=True)
+        soon.sort(key=lambda x: x["at"] or self._air_time(x) or 0)
+        return {"episodes": new + soon}
 
     def add_title(self, item_type, source, source_id, collections=(), hint=None, listed=True):
         """Add a title. With `hint` (what a search result already shows: its name,
@@ -4087,6 +4204,7 @@ class Handler(BaseHTTPRequestHandler):
     ROUTES = [
         ("GET", r"/api/ping", "ping"),
         ("GET", r"/api/state", "state"),
+        ("GET", r"/api/latest", "latest"),
         ("GET", r"/api/version", "version"),
         ("GET", r"/api/title-ask", "title_ask"),
         ("POST", r"/api/pair/request", "pair_request"),
@@ -4546,6 +4664,9 @@ class Handler(BaseHTTPRequestHandler):
             ask = self.app._title_ask
             out["ask"] = ask["id"] if ask and time.time() - ask["at"] < 300 else ""
         return out
+
+    def api_latest(self, body):
+        return self.app.latest()
 
     def api_title_ask(self, body):
         return {"ask": self.app.title_ask()}
@@ -5823,7 +5944,8 @@ class Handler(BaseHTTPRequestHandler):
     def api_season(self, body, item_id, number):
         item = self.app.item(item_id)
         ref = item["tmdb_ref"]
-        if item["type"] == "anime" or not ref.startswith("tv/"):
+        # (an anime from MyAnimeList numbers its episodes its own way - TMDB's seasons aren't its)
+        if (item["type"] == "anime" and item["source"] != "tmdb") or not ref.startswith("tv/"):
             return {"episodes": []}
         tmdb = metadata.TMDB(self.app.settings.get()["tmdb_api_key"])
         return {"episodes": tmdb.season(ref.split("/")[1], int(number))}
@@ -6045,4 +6167,5 @@ def start_background_refresh(app: App):
     live.daemon = True
     live.start()
     threading.Thread(target=app.refresh_stale, daemon=True).start()
+    threading.Thread(target=app._airing_loop, daemon=True).start()
     threading.Thread(target=library.watch, args=(app,), daemon=True).start()

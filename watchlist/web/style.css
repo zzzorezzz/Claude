@@ -417,6 +417,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-
 #toasts { position: fixed; z-index: 200; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
 .toast { background: #fff; color: #000; padding: 12px 18px; border-radius: 6px; font-weight: 600; box-shadow: 0 8px 30px rgba(0,0,0,.6); animation: pop .2s ease; max-width: 80vw; }
 .toast.error { background: #e5484d; color: #fff; }
+/* An episode not out yet (a show still airing): greyed, with the day it airs */
+.ep.unaired { opacity: .45; cursor: default; }
+.ep.unaired .ep-thumb { filter: grayscale(1); }
+.tag-soon { background: rgba(255,255,255,.08); color: var(--muted, #9aa0aa); border: 1px dashed rgba(255,255,255,.25); }
+/* Latest episodes on Home: which episode and when, over its show's poster */
+.badge-latest { position: absolute; top: 6px; left: 6px; right: 6px; z-index: 2; font-size: 10px; font-weight: 800; letter-spacing: .04em;
+  padding: 3px 7px; border-radius: 4px; background: rgba(0,0,0,.78); color: #fff; text-align: center; }
+.badge-latest.new { background: var(--accent, #7c5cff); }
 /* "Is this the right one?" after a title first plays from a site: it can be answered */
 .toast.title-check { pointer-events: auto; max-width: min(460px, 92vw); font-weight: 500; line-height: 1.4; }
 .toast.title-check .btns { display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end; }

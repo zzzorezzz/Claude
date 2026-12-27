@@ -31,6 +31,9 @@ METADATA_FIELDS = (
     "revenue", "mal_members", "mal_rank", "runtime", "cast", "studios", "seasons",
     "episodes_total", "airing_status", "trailer", "links", "tmdb_ref", "format",
     "media_type", "tmdb_collection", "date", "language",
+    # A show still airing: its next episode and the last one out ({"s", "e", "date", "at"}) and,
+    # for an anime, how many are out (TMDB's details; AniList's schedule for MyAnimeList's).
+    "next_air", "last_air", "aired",
 )
 
 # How often (seconds) to look for changes the other computer made.
@@ -74,6 +77,7 @@ def _blank_item() -> dict:
         "revenue": None, "mal_members": None, "mal_rank": None, "runtime": None,
         "cast": [], "studios": [], "seasons": [], "episodes_total": None,
         "airing_status": "", "trailer": "", "links": {}, "tmdb_ref": "",
+        "next_air": None, "last_air": None, "aired": None,
         # tv / ova / ona / special / tv_special / movie (from MyAnimeList or TMDB).
         "media_type": "", "tmdb_collection": None,
         # Things you control.

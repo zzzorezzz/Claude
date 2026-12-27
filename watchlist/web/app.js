@@ -1115,11 +1115,48 @@ function renderHome(view) {
     ${S.genre ? `<div class="row">${filterNote()}</div>` : ''}
     ${typeof REMOTE !== 'undefined' && REMOTE ? '<div id="device-downloads"></div>' : ''}
     ${continueRowHTML()}
+    ${S.genre ? '' : '<div id="latest-row"></div>'}
     ${simpleMode() ? '' : downloadsSectionHTML()}
     <div class="section-head"><h2>Your list</h2><span class="muted small">everything you've added, downloaded or not</span></div>
     ${rows}${aboutHTML()}</div>`;
   if (typeof deviceDownloadsButton === 'function') deviceDownloadsButton();
+  drawLatest();
 }
+
+// Latest episodes: new ones of the shows in your list (out in the last days, not watched yet)
+// and the ones coming this week - each its show's poster, with which episode and when.
+async function drawLatest() {
+  const box = $('#latest-row');
+  if (!box) return;
+  let rows = [];
+  try { rows = (await api('GET', '/api/latest')).episodes || []; } catch { return; }
+  if (!box.isConnected) return;
+  const cards = rows.map((r) => {
+    const item = findItem(r.item_id);
+    if (!item) return '';
+    const label = epLabel({ season: r.s, episode: r.e });
+    const when = r.when === 'new' ? 'NEW' : fmtAirDay(r.at ? new Date(r.at * 1000).toISOString().slice(0, 10) : r.date);
+    return `<div class="card card-latest" data-id="${esc(item.id)}" data-latest="${esc(`${r.s}:${r.e}`)}" data-when="${esc(r.when)}" tabindex="0">
+      <div class="poster-fallback">${esc(item.title)}</div>
+      ${item.poster ? `<img class="poster" src="${esc(item.poster)}" alt="" loading="lazy" decoding="async">` : ''}
+      <span class="badge-latest ${r.when}">${esc(when)} · ${esc(label)}</span>
+      <div class="card-info"><div class="card-title">${esc(item.title)}</div>
+        <div class="card-meta">${esc(r.name || (r.when === 'new' ? 'Out now' : 'Coming soon'))}</div></div></div>`;
+  }).join('');
+  box.innerHTML = cards ? `<section class="row row-latest"><div class="row-head"><h2>Latest episodes</h2>
+      <span class="muted small">new and coming this week, from the shows in your list</span></div>
+    <div class="row-track">${cards}</div></section>` : '';
+}
+document.addEventListener('click', (e) => {
+  const card = e.target.closest('.card-latest');
+  if (!card) return;
+  e.stopPropagation();
+  const item = findItem(card.dataset.id);
+  if (!item) return;
+  const [season, episode] = card.dataset.latest.split(':').map(Number);
+  if (card.dataset.when === 'new') openWatch(item, { season, episode });
+  else openTitle(item.id);
+}, true);
 
 // What Watch Anything is for (at the bottom of the home screen; it can be hidden).
 function aboutHTML(always = false) {
@@ -3239,7 +3276,10 @@ function drawTitle(wrap) {
     const total = item.seasons.filter((s) => s.number > 0).reduce((n, s) => n + (s.episodes || 0), 0) || item.episodes_total || 0;
     const done = absoluteIndex(item, item.progress) - 1;
     const pct = total ? Math.min(100, (done / total) * 100) : 0;
-    progress = `<div class="progress-box"><span class="muted">Up next</span><b>${epLabel(item.progress)}</b>
+    // (the next one not out yet: when it airs)
+    const nextAir = episodeOut(item, item.progress.season, item.progress.episode, null);
+    progress = `<div class="progress-box"><span class="muted">Up next</span><b>${epLabel(item.progress)}</b>${nextAir.out ? ''
+      : ` <span class="muted small">${nextAir.when ? `airs ${esc(fmtAirDay(nextAir.when))}` : 'not out yet'}</span>`}
       <div class="bar"><i style="width:${pct.toFixed(1)}%"></i></div>
       <span class="muted small">${done} of ${total || '?'} watched</span>
       <button class="btn btn-ghost btn-sm" data-t="watched">${ICON.check} Mark watched</button>
@@ -3886,6 +3926,11 @@ async function titleClick(wrap, e) {
   const ep = e.target.closest('[data-ep]');
   if (ep) {
     const [s, n] = ep.dataset.ep.split(':').map(Number);
+    if (ep.hasAttribute('data-unaired') && !e.target.closest('.ep-set')) {
+      const when = ep.dataset.unaired;
+      toast(when ? `${epLabel({ season: s, episode: n })} airs ${fmtAirDay(when)} - it isn't out yet` : `${epLabel({ season: s, episode: n })} isn't out yet`);
+      return;
+    }
     if (e.target.closest('.ep-set')) {
       try {
         upsert(await api('PUT', `/api/items/${item.id}`, { progress: { season: s, episode: n } }));
@@ -4829,9 +4874,11 @@ async function drawEpisodes(wrap) {
   const available = new Set(Object.keys(files0).filter((k) => !files0[k].stream));
   const streamable = new Set(Object.keys(files0).filter((k) => files0[k].stream));
   if (!count) {
-    // Unknown episode count (still airing): use what's on disk, or the progress.
+    // Unknown episode count (still airing): what's out and the next one, else what's on disk or
+    // the progress (and, knowing nothing, a dozen).
     const onDisk = [...available, ...streamable].filter((k) => k.startsWith(`${st.season}:`)).map((k) => Number(k.split(':')[1]));
-    count = Math.max(item.progress.season === st.season ? item.progress.episode : 0, ...onDisk, 12);
+    const out = item.aired != null ? item.aired + (item.next_air ? 1 : 0) : 0;
+    count = Math.max(item.progress.season === st.season ? item.progress.episode : 0, ...onDisk, out || (onDisk.length ? 0 : 12), 1);
   }
   const PAGE = 100;
   const pages = Math.ceil(count / PAGE);
@@ -4842,9 +4889,9 @@ async function drawEpisodes(wrap) {
   $('#season-sel', picker)?.addEventListener('change', (e) => { st.season = Number(e.target.value); st.page = 0; drawEpisodes(wrap); });
   $('#page-sel', picker)?.addEventListener('change', (e) => { st.page = Number(e.target.value); drawEpisodes(wrap); });
 
-  // TMDB has episode names and pictures for TV shows.
+  // TMDB has episode names and pictures (and air dates) for shows from it.
   let details = null;
-  if (item.type === 'tv' && item.tmdb_ref.startsWith('tv/')) {
+  if (item.tmdb_ref && item.tmdb_ref.startsWith('tv/') && (item.type === 'tv' || item.source === 'tmdb')) {
     details = st.seasons[st.season];
     if (details === undefined) {
       st.seasons[st.season] = null;
@@ -4863,10 +4910,13 @@ async function drawEpisodes(wrap) {
   for (let n = st.page * PAGE + 1; n <= Math.min(count, (st.page + 1) * PAGE); n++) {
     const d = byNum[n];
     const key = `${st.season}:${n}`;
-    const watched = st.season < p.season || (st.season === p.season && n < p.episode);
+    // (Specials - season 0 - aren't watched by being before season 1)
+    const watched = st.season > 0 && (st.season < p.season || (st.season === p.season && n < p.episode));
     const current = st.season === p.season && n === p.episode;
     const tf = files0[key]?.torrent;
+    const air = episodeOut(item, st.season, n, d);
     const tags = [
+      air.out ? '' : `<span class="tag tag-soon" title="Not out yet">${air.when ? `Airs ${esc(fmtAirDay(air.when))}` : 'Not out yet'}</span>`,
       current ? '<span class="tag tag-next">UP NEXT</span>' : '',
       available.has(key) ? `<span class="tag tag-pc">ON ${pcName().toUpperCase()}${tf ? ' · TORRENT' : ''}</span>`
         : streamable.has(key) ? `<span class="tag tag-stream" title="Plays from the torrent while it downloads">STREAM${tf && tf.progress > 0 ? ` · ${Math.round(tf.progress * 100)}%` : ''}</span>`
@@ -4885,14 +4935,14 @@ async function drawEpisodes(wrap) {
         ${f.torrent && !f.torrent.complete ? `<button class="ep-move" data-whole="${esc(key)}" title="Download this episode whole now, without playing it (faster than while streaming). It's deleted like the others unless Keep downloaded episodes is ticked">⤓ Download</button>` : ''}
         ${!f.stream || (f.torrent && f.torrent.progress > 0) ? `<button class="ep-move ep-del" data-del="${esc(key)}" title="${f.torrent ? 'Delete what\'s downloaded of this episode' : 'Move this file to the Recycle Bin / Trash'}">${ICON.trash}</button>` : ''}</div>` : '');
     if (d) {
-      rows.push(`<div class="ep ${current ? 'current' : ''} ${watched ? 'watched' : ''}" data-ep="${key}">
+      rows.push(`<div class="ep ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
         <div class="ep-num">${n}</div>
         ${d.still ? `<img class="ep-thumb" src="${esc(d.still)}" alt="" loading="lazy">` : `<div class="ep-thumb">${ICON.play}</div>`}
         <div><div class="ep-title">${esc(d.name || `Episode ${n}`)}${d.runtime ? `<small>${d.runtime}m</small>` : ''}</div>
           <div class="ep-desc">${esc(d.overview)}</div>${bar}</div>
         <div class="ep-tags">${tags}${epMore(key, n)}</div></div>`);
     } else {
-      rows.push(`<div class="ep compact ${current ? 'current' : ''} ${watched ? 'watched' : ''}" data-ep="${key}">
+      rows.push(`<div class="ep compact ${current ? 'current' : ''} ${watched ? 'watched' : ''} ${air.out ? '' : 'unaired'}" data-ep="${key}" ${air.out ? '' : `data-unaired="${esc(air.when || '')}"`}>
         <div class="ep-num">${n}</div><div><div class="ep-title">Episode ${n}</div>${bar}</div><div class="ep-tags">${tags}${epMore(key, n)}</div></div>`);
     }
   }
@@ -4900,6 +4950,35 @@ async function drawEpisodes(wrap) {
 }
 
 const epMore = (key, n) => `<button class="ep-more" type="button" data-epmore="${esc(key)}" aria-label="More for episode ${n}">⋯</button>`;
+
+// Whether an episode of a show still airing is out: {out, when} - when: the day it airs (its own
+// air date from TMDB, or the show's next episode's), "" when that isn't known.
+function episodeOut(item, season, n, detail) {
+  const today = new Date();
+  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (detail && detail.air_date) return { out: detail.air_date <= ymd(today), when: detail.air_date };
+  const next = item.next_air;
+  const nextDay = next ? (next.at ? ymd(new Date(next.at * 1000)) : next.date || '') : '';
+  const isNext = next && (next.s || 1) === season && next.e === n;
+  if (item.source === 'mal' && item.aired != null && next) {
+    if (n <= item.aired) return { out: true, when: '' };
+    return { out: false, when: isNext ? nextDay : '' };
+  }
+  const last = item.last_air;
+  if (last && next) {
+    const after = season > (last.s || 1) || (season === (last.s || 1) && n > last.e);
+    if (after) return { out: false, when: isNext ? nextDay : '' };
+  }
+  return { out: true, when: '' };
+}
+// "Fri 3 Jan" (and the year when it isn't this one).
+function fmtAirDay(day) {
+  const d = new Date(`${String(day).slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return String(day);
+  const opts = { weekday: 'short', day: 'numeric', month: 'short' };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+  return d.toLocaleDateString(undefined, opts);
+}
 
 /* ========================================================== watch flow */
 

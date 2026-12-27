@@ -254,7 +254,9 @@ class TMDB:
                         episodes_total=d.get("number_of_episodes"),
                         runtime=runtimes[0] if runtimes else None,
                         studios=[n["name"] for n in d.get("networks", [])[:3]],
-                        airing_status=d.get("status") or "")
+                        airing_status=d.get("status") or "",
+                        next_air=_tmdb_episode(d.get("next_episode_to_air")),
+                        last_air=_tmdb_episode(d.get("last_episode_to_air")))
         return item
 
     def collection(self, collection_id):
@@ -368,6 +370,45 @@ MAL_SEARCH_FIELDS = ("id,title,main_picture,alternative_titles,start_date,synops
 MAL_DETAIL_FIELDS = ("id,title,main_picture,alternative_titles,start_date,end_date,synopsis,"
                      "mean,rank,popularity,num_list_users,num_scoring_users,media_type,status,"
                      "genres,num_episodes,average_episode_duration,studios,rating")
+
+def _tmdb_episode(ep):
+    """TMDB's next / last episode of a show as {"s", "e", "date", "name"} (None when there's none)."""
+    if not isinstance(ep, dict) or not ep.get("episode_number"):
+        return None
+    return {"s": ep.get("season_number") or 1, "e": ep["episode_number"], "date": ep.get("air_date") or "",
+            "name": ep.get("name") or ""}
+
+
+ANILIST = "https://graphql.anilist.co"
+_ANILIST_QUERY = """query ($ids: [Int], $page: Int) { Page(page: $page, perPage: 50) {
+  media(idMal_in: $ids, type: ANIME) { idMal status episodes nextAiringEpisode { episode airingAt } } } }"""
+
+
+def anilist_airing(mal_ids):
+    """When airing anime (by MyAnimeList's numbers - nothing else is sent) have their next episode
+    out, from AniList's schedule (free, no key), 50 a request: {mal id: {"status", "episodes",
+    "next": {"e", "at"} or None}}. {} when AniList can't be reached."""
+    import json
+    ids = sorted({int(x) for x in mal_ids if str(x).isdigit()})
+    out = {}
+    for i in range(0, len(ids), 50):
+        body = json.dumps({"query": _ANILIST_QUERY, "variables": {"ids": ids[i:i + 50], "page": 1}}).encode()
+        req = urllib.request.Request(ANILIST, data=body, headers={"Content-Type": "application/json", "Accept": "application/json",
+                                                                   "User-Agent": "WatchAnything"})
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=ssl_context()) as r:
+                data = json.loads(r.read(4 << 20).decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            return out
+        for m in ((data.get("data") or {}).get("Page") or {}).get("media") or []:
+            if not m.get("idMal"):
+                continue
+            nxt = m.get("nextAiringEpisode") or None
+            out[str(m["idMal"])] = {"status": m.get("status") or "", "episodes": m.get("episodes"),
+                                    "next": {"e": nxt["episode"], "at": nxt["airingAt"]} if nxt and nxt.get("episode") else None}
+        time.sleep(0.7)                       # (AniList asks for at most 90 a minute)
+    return out
+
 
 MAL_STATUS = {"finished_airing": "Finished airing", "currently_airing": "Currently airing",
               "not_yet_aired": "Not yet aired"}
