@@ -260,18 +260,28 @@ class Session:
 
     def command(self):
         base = list(self.mpv) if isinstance(self.mpv, (list, tuple)) else [self.mpv]
+        # (keep-open: a file's end - the real one or a site's video stopping early - is the
+        # player script's to say what happens, when it's there: watchlist_skip.lua)
+        scripted = any(str(a).startswith("--script=") and "watchlist_skip" in str(a) for a in self.extra_args)
         cmd = base + [f"--input-ipc-server={self.address}", "--force-window=immediate",
-               "--keep-open=no", "--idle=no", "--save-position-on-quit=no", "--terminal=no",
+               f"--keep-open={'always' if scripted else 'no'}", "--keep-open-pause=no", "--idle=no", "--save-position-on-quit=no", "--resume-playback=no", "--terminal=no",
                "--sub-auto=fuzzy", "--slang=en,eng,english", "--autofit-larger=90%x90%",
                "--title=${media-title} - Watch Anything",
                # Video sites' chunks can be named like pictures (.image, .jpg...): newer FFmpeg
                # (the Mac's) turns those down unless told not to.
-               "--demuxer-lavf-o-append=extension_picky=0"]
+               "--demuxer-lavf-o-append=extension_picky=0",
+               # (a piece of a site's video that fails is asked for again, not skipped - skipping
+               # them all looks like the episode's end)
+               "--demuxer-lavf-o-append=seg_max_retry=3"]
         if self.audio_langs:
             cmd.append(f"--alang={self.audio_langs}")
         cmd += self.extra_args
         if self.playlist:
-            listing = Path(tempfile.gettempdir()) / f"watchanything-{self.address[-10:]}.m3u"
+            if self._seek_to:
+                # (where you stopped: the first episode is asked for from there, not jumped to)
+                cmd.append(f"--script-opts-append=watchlist-start={int(self._seek_to)}")
+                self._seek_to = 0
+            listing = self._listing = Path(tempfile.gettempdir()) / f"watchanything-{self.address[-10:]}.m3u"
             lines = ["#EXTM3U"]
             for entry in self.entries:
                 lines += [f"#EXTINF:-1,{(entry.get('label') or '').replace(chr(10), ' ')}", entry["path"]]
@@ -376,7 +386,9 @@ class Session:
                             self._arrived()              # (the same entry again)
                 elif event == "end-file":
                     if msg.get("reason") == "eof":
-                        self._wrap_up_current(reached_end=True)
+                        # (watched only when it got near its end - a video that stopped early
+                        # isn't: player script and app get it again)
+                        self._wrap_up_current()
                     self._between, self._opened_at = True, 0.0
                 elif event == "start-file":
                     self._between, self._opened_at = True, 0.0
@@ -400,6 +412,11 @@ class Session:
                     pass
             self._wrap_up_current()
             self.ended = True
+            if getattr(self, "_listing", None):
+                try:
+                    self._listing.unlink()           # (the playlist mpv was given: not left behind)
+                except OSError:
+                    pass
             if sys.platform != "win32":
                 try:
                     os.unlink(self.address)
@@ -498,14 +515,10 @@ class Session:
             return None
         return entry
 
-    def swap(self, entry, at=0):
-        """The episode playing, swapped for another file of it (its dub, say) from where it is."""
-        i = self.index
-        entry = dict(entry, appended=True)
-        self._swapping = entry["path"]
-        self.entries[i] = entry
-        self.loaded = False
-        opts = [f"start={max(0, int(at))}"]
+    @staticmethod
+    def _file_opts(entry, at=None):
+        """mpv's options for one file: where it starts, and - a site's video - asked for as from its page."""
+        opts = [f"start={max(0, int(at))}"] if at is not None else []
         if entry.get("web"):
             # (a site's video: sent as from its page - another server may want another Referer)
             headers = entry.get("headers") or {}
@@ -516,8 +529,26 @@ class Session:
             fields = [f"{k}: {v}" for k, v in headers.items() if k in ("Origin", "Cookie") and v]
             if fields:
                 opts.append(_file_opt("http-header-fields", ",".join(x.replace(",", "\\,") for x in fields)))
-        return self.send(["loadfile", entry["path"], "insert-next-play", -1, ",".join(opts)],
+        return ",".join(opts)
+
+    def swap(self, entry, at=0):
+        """The episode playing, swapped for another file of it (its dub, say) from where it is."""
+        i = self.index
+        entry = dict(entry, appended=True)
+        self._swapping = entry["path"]
+        self.entries[i] = entry
+        self.loaded = False
+        return self.send(["loadfile", entry["path"], "insert-next-play", -1, self._file_opts(entry, at)],
                          ["playlist-remove", i])
+
+    def replace_at(self, index, entry, at=0):
+        """An entry of the playlist that couldn't be opened, swapped for another file of it, which
+        plays now (not the entry after it, which mpv moved on to)."""
+        entry = dict(entry, appended=True)
+        self.entries[index] = entry
+        self.loaded = False
+        return self.send(["loadfile", entry["path"], "insert-at-play", index, self._file_opts(entry, at)],
+                         ["playlist-remove", index + 1])
 
     def jump(self, index):
         """Play another entry of the playlist (a watch party's host moved to it)."""

@@ -115,7 +115,7 @@ function wpCommands(list) {
   }
 }
 
-async function wpLoad(index, at = 0, { paused = false, reload = false, convert = false, stream = false } = {}) {
+async function wpLoad(index, at = 0, { paused = false, reload = false, convert = false, stream = false, fresh = false } = {}) {
   const s = WP.s;
   if (!s) return;
   wpSavedWatched(s);
@@ -142,7 +142,7 @@ async function wpLoad(index, at = 0, { paused = false, reload = false, convert =
   if (s.launch.offline) { wpError(`It isn't saved on this ${typeof deviceWord === 'function' ? deviceWord() : 'device'}, and the PC can't be reached.`, false); return; }
   try {
     media = await api('POST', `/api/web/${s.sid}/open`, { index, at, caps: wpCaps(), quality: s.quality || undefined,
-      burn: s.burn ?? undefined, convert: convert || undefined });
+      burn: s.burn ?? undefined, convert: convert || undefined, fresh: fresh || undefined });
   } catch (err) {
     if (token !== s.token) return;                    // (moved on meanwhile: Next pressed again)
     if (err.code === 'closed') { wpClose(true, s); return; }
@@ -676,6 +676,15 @@ function wpWire(el) {
   v.addEventListener('ended', async () => {
     const s = WP.s;
     if (!s) return;
+    // A site's video that stopped before its end (a part whose address ran out): got again and
+    // played on from there - not counted as watched, the next one not started in its place.
+    const total = wpTotal(), now = wpNow();
+    if (s.media?.how === 'site' && total && now < total * 0.9 && total - now > 120) {
+      s.early = (s.early && Math.abs(s.early.at - now) < 20) ? { at: now, times: s.early.times + 1 } : { at: now, times: 1 };
+      if (s.early.times <= 2) { wpLoad(s.index, now, { reload: true, fresh: true }); return; }
+      wpError("This part won't load from the site - try another source, or the next episode.", true);
+      return;
+    }
     wpSavedWatched(s);
     try { await api('POST', `/api/web/${s.sid}/state`, { index: s.index, pos: wpTotal(), dur: wpTotal(), paused: true, ended: true, after: s.seq }); } catch { /* fine */ }
     if (s.index < s.entries.length - 1 && wpQ('.wp-upnext').dataset.cancel !== '1') wpLoad(s.index + 1, 0);

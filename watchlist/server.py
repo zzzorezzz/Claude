@@ -127,6 +127,7 @@ class App:
         # matching of a title's episodes (the latest run per title goes on) and how far it is.
         self._online_found, self._link_runs, self._link_progress = {}, {}, {}
         self._finding = {}               # (title, episode) -> being found now (an Event)
+        self._reopened = {}              # (title, episode) -> when it was found again (it wouldn't open)
         self._tried_sources = {}         # (title, episode) -> sources that didn't play there
         # What you showed the app on each site, finding a video yourself (picker.py).
         phone_player.on_closed = self._player_exited          # (the phone's player closed)
@@ -304,7 +305,7 @@ class App:
                 dict(info, video=dict(info["video"], codec=f"{info['video']['codec']}-converted"),
                      audio=[dict(a, codec=f"{a['codec']}-converted") for a in info["audio"]]))
 
-    def web_media(self, session, index, at=0.0, caps=None, quality=None, burn=None, convert=False):
+    def web_media(self, session, index, at=0.0, caps=None, quality=None, burn=None, convert=False, fresh=False):
         """What the phone's player opens for an entry: {"src", "type" ("hls" / "mp4"), "offset" (where
         the video it gets starts, in the episode), "duration", "audio", "subs", "how"}."""
         if not 0 <= index < len(session.entries):
@@ -320,6 +321,12 @@ class App:
         if entry.get("web") or entry.get("online"):
             # A site's video: through the app, as the site wants it asked for (its headers stay here).
             got = self._online_found.get((item["id"], key))
+            if got and (fresh or time.time() - got[2] > self.FOUND_FOR):
+                # (it stopped early - its address ran out - or was found a while ago: found again)
+                try:
+                    got = self._found_again(item, key, entry, got)
+                except scrape.ScrapeError as e:
+                    raise ApiError(f"couldn't get it again ({e})", code="no_video") from e
             path = str(entry.get("path") or "")
             if not got and path.startswith(("http://", "https://")) and "/online/" not in path \
                     and not path.startswith("http://127.0.0.1"):
@@ -1969,6 +1976,11 @@ class App:
             audio_langs="jpn,ja,japanese,eng,en" if item["type"] == "anime" else "",
             on_progress=self._save_position, on_finished=self._finished_entry, first=first, playlist=playlist,
             on_exit=self._player_exited)
+        if web:
+            # (what every file of the player is asked for with: the first site video's page)
+            headers = web.get("headers") or {}
+            session.web_headers = {"Referer": web.get("referer") or "",
+                                   **{k: headers[k] for k in ("Origin", "Cookie") if headers.get(k)}}
         session.listeners.append(self._player_message)
         return session
 
@@ -2389,6 +2401,10 @@ class App:
             threading.Thread(target=self._in_player, args=(session, self.use_server, args[1]), daemon=True).start()
         elif args[0] == "watchlist-other-site":
             threading.Thread(target=self._in_player, args=(session, self._other_site), daemon=True).start()
+        elif args[0] == "watchlist-early-end" and len(args) > 1:
+            threading.Thread(target=self._in_player, args=(session, self._early_end, args[1]), daemon=True).start()
+        elif args[0] == "watchlist-open-failed" and len(args) > 1:
+            threading.Thread(target=self._in_player, args=(session, self._open_failed, args[1]), daemon=True).start()
         elif args[0] == "watchlist-wrong-title":
             threading.Thread(target=self._in_player, args=(session, self._wrong_title), daemon=True).start()
 
@@ -2912,7 +2928,7 @@ class App:
         slot = (item["id"], key)
         gen = self._online_gen.get(item["id"], 0)
         # (being found for another site, version or picked title: not waited for - looked for here)
-        wanted = (prefer, track, pin, tuple(skip))
+        wanted = (prefer, track, pin)          # (not the sites left out: the look-ahead's find is the same find)
         for _ in range(2):
             got = self._online_found.get(slot)
             # (only from the site that comes first for it now: the one asked for, the one you
@@ -3309,6 +3325,15 @@ class App:
                 if e.get("key") == key and e.get("online"):
                     e["party"] = details
         threading.Thread(target=self._link_around, args=(item_id, site, key, playing), daemon=True).start()
+        sent = getattr(playing, "web_headers", None) if playing is not None and not launcher.ANDROID else None
+        if sent is not None and ".m3u8" in found["url"].lower():
+            want = {"Referer": found.get("referer") or "",
+                    **{k: v for k, v in (found.get("headers") or {}).items() if k in ("Origin", "Cookie") and v}}
+            if any((want.get(k) or "") != (sent.get(k) or "") for k in ("Referer", "Origin", "Cookie")):
+                # (another site's or server's video than the first one's - the player asks every file as
+                # from the first one's page: this one goes through the app, asked for as from its own)
+                return hlsfix.local_url(f"http://127.0.0.1:{self.torrents.port}/hls/{self.torrents.token}",
+                                        found["url"], found.get("headers"), found.get("referer"))
         return self._playable(found)
 
     def _playable(self, found):
@@ -3727,15 +3752,75 @@ class App:
     @staticmethod
     def _web_started(session, wait=12):
         """(True, "") once a video from a site plays (or is still loading after
-        `wait` seconds); (False, why) when the player closed without playing."""
+        `wait` seconds); (False, why) when the player closed without playing, or moved on to the
+        next episode because this one couldn't be opened."""
+        first = session.index
         deadline = time.time() + wait
         while time.time() < deadline:
+            if session.index != first:
+                return False, "the site's video couldn't be opened"
             if session.pos is not None:
                 return True, ""
             if session.ended:
                 return False, player.why_it_stopped(session) or "the stream refused to play"
             time.sleep(0.25)
         return True, ""
+
+    def _found_again(self, item, key, entry, got):
+        """A site's video found again from the same server (its address had run out): (site,
+        found, when), kept for the episode. Raises ScrapeError."""
+        site, found = got[0], got[1]
+        season, episode = self._key_numbers(key) if ":" in key else (None, None)
+        x = found.get("stream") or {}
+        stream = f"{x['id']}:{x.get('kind') or ''}:{x.get('label') or ''}" if x.get("id") else ""
+        new = self.scraper.resolve(site, item, season, episode, track=x.get("kind") or entry.get("track") or "",
+                                   stream=stream, fresh=True, remember=False)
+        if not new.get("url") or self._another_episodes(item["id"], key, new):
+            raise scrape.ScrapeError("the site didn't give this episode's video again")
+        self._online_found[(item["id"], key)] = got = (site, new, time.time())
+        return got
+
+    def _early_end(self, session, at):
+        """A site's video that stopped before its end (a seek into a part whose address had run
+        out, the site dropping it): found again - from the same server - and played on from there."""
+        entry = session.current() or {}
+        key = entry.get("key") or ""
+        got = self._online_found.get((session.item_id, key))
+        if not got or not (entry.get("web") or entry.get("online")):
+            return
+        item = self.store.get(session.item_id)
+        try:
+            site, new, _ = self._found_again(item, key, entry, got)
+        except scrape.ScrapeError as e:
+            session.send(["show-text", f"Couldn't get it again ({e}) - press S for another server", 6000])
+            return
+        session.swap(dict(self._web_entry(item, site, key, new), online=True), float(at))
+
+    def _open_failed(self, session, index):
+        """An episode from a site that couldn't be opened at all (its address had run out, the site
+        turned it away): found again - once - and opened, rather than the next one in its place."""
+        index = int(index)
+        if not 0 <= index < len(session.entries):
+            return
+        entry = session.entries[index]
+        key, label = entry.get("key") or "", entry.get("label") or "That episode"
+        slot = (session.item_id, key)
+        if time.time() - self._reopened.get(slot, 0) < 180 or ":" not in key:
+            session.send(["show-text", f"{label} couldn't be opened from the site - press < to try it again", 6000])
+            return
+        self._reopened[slot] = time.time()
+        got = self._online_found.pop(slot, None)
+        item = self.store.get(session.item_id)
+        season, episode = self._key_numbers(key)
+        session.send(["show-text", f"{label} didn't open - finding it again…", 4000])
+        try:
+            site, found = self._online_find(item, season, episode, track=entry.get("track") or "",
+                                            prefer=got[0]["id"] if got else "", fresh=True)
+        except OnlineError as e:
+            session.send(["show-text", f"{label} couldn't be found again ({e})"[:200], 6000])
+            return
+        self._online_found[slot] = (site, found, time.time())
+        session.replace_at(index, dict(self._web_entry(item, site, key, found), online=True))
 
     def _web_entry(self, item, site, key, found):
         """A player entry for a video found on a site: its subtitles, and what a watch party needs."""
@@ -4342,8 +4427,8 @@ class Handler(BaseHTTPRequestHandler):
             for chunk in got[1]:
                 if self.command != "HEAD":
                     self.wfile.write(chunk)
-        except OSError:
-            pass                                  # (the player let go of it)
+        except Exception:  # noqa: BLE001 - (the player let go of it, or the site's answer broke off: it ends here)
+            pass
         finally:
             got[1].close()
 
@@ -4539,7 +4624,8 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             raise ApiError("which episode?") from None
         return self.app.web_media(session, index, float(body.get("at") or 0), body.get("caps") or {},
-                                  body.get("quality"), body.get("burn"), convert=bool(body.get("convert")))
+                                  body.get("quality"), body.get("burn"), convert=bool(body.get("convert")),
+                                  fresh=bool(body.get("fresh")))
 
     def api_web_state(self, body, sid):
         """The phone's player: what it's doing (where it is, paused, which episode) - your place

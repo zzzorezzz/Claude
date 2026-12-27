@@ -214,9 +214,9 @@ class QuietTest(unittest.TestCase):
     def test_a_hidden_window_says_its_hidden_so_its_kept_quiet(self):
         opts = {"adblock": True}
         with mock.patch.object(webtools, "_webview") as wv, mock.patch.object(webtools, "patch"):
-            webtools._hidden_window("https://site.test/page", opts)
+            win = webtools._hidden_window("https://site.test/page", opts)
         self.assertTrue(opts["hidden"])
-        self.assertIs(webtools._pending["https://site.test/page"], opts)
+        self.assertIs(webtools._by_window[win.uid], opts)        # (its own, by the window itself)
         wv.return_value.create_window.assert_called_once()
 
     def test_the_phones_hidden_pages_are_muted_but_not_the_one_you_see(self):

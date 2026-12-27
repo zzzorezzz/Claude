@@ -54,7 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo tomasklaen/uosc --pattern uosc.zip --dir uosc-dl
+          gh release download 5.13.0 --repo tomasklaen/uosc --pattern uosc.zip --dir uosc-dl
           7z x uosc-dl/uosc.zip -ouosc-dl/x -y | Out-Null
           New-Item -ItemType Directory -Force watchlist/mpv_config/scripts | Out-Null
           Copy-Item -Recurse uosc-dl/x/fonts watchlist/mpv_config/
@@ -211,7 +211,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo tomasklaen/uosc --pattern uosc.zip --dir uosc-dl
+          gh release download 5.13.0 --repo tomasklaen/uosc --pattern uosc.zip --dir uosc-dl
           ditto -x -k uosc-dl/uosc.zip uosc-dl/x
           mkdir -p watchlist/mpv_config/scripts
           cp -R uosc-dl/x/fonts watchlist/mpv_config/

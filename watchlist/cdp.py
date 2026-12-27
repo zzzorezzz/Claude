@@ -658,6 +658,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                                              0 if ".m3u8" in f[0].lower() or ".mpd" in f[0].lower() else 1, after.index(f)))
             return {"url": best[0], "headers": best[1], "subs": list(opts["subs"]), "servers": webtools.servers_of(opts, url),
                     "listed": list(opts.get("listed") or []), "where": opts.get("where"),
+                    "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at")),
                     "videos": [f[0] for f in found]}
         except (CDPError, OSError):
             return None

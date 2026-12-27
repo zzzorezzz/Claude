@@ -311,11 +311,20 @@ CLICK_JS = r"""(() => {
     const squash = (t) => norm(t).replace(/\s+/g, '');
     const said = (el) => [norm(el.innerText || el.textContent), squash(el.textContent)];
     const bare = squash(want.label);
+    // (Sub / Dub is pressed on the player, never on a link to another page - another show's card
+    // with a SUB badge in a sidebar would take the page to that show)
+    const leaves = (el) => {
+      if (!/^(sub|dub|raw)$/i.test(want.label || '')) return false;
+      const a = el.closest('a[href]');
+      const href = a ? a.getAttribute('href') || '' : '';
+      if (!a || /^(#|javascript:)/i.test(href)) return false;
+      try { const u = new URL(a.href, location.href); return u.origin + u.pathname !== location.origin + location.pathname; } catch (e) { return false; }
+    };
     // The button itself, not a box around it: its name exactly, else the smallest match.
     const found = els.filter((el) => {
       const [text, packed] = said(el);
       const title = norm(el.getAttribute('title') || '');
-      return (text.includes(label) || packed.includes(bare) || title.includes(label)) && kindOk(el);
+      return (text.includes(label) || packed.includes(bare) || title.includes(label)) && kindOk(el) && !leaves(el);
     });
     const exact = found.filter((el) => { const [text, packed] = said(el); return text === label || packed === bare; });
     const named = want.exact ? found.filter((el) => { const [text, packed] = said(el);
@@ -331,7 +340,7 @@ CLICK_JS = r"""(() => {
     }
     const d = dropdowns();
     if (d === 'chosen') { done(); return; }
-    if (want.exact && !d && !opened.size && tries >= 12 && document.readyState === 'complete') { fetch('__NO_CLICK__').catch(() => {}); return; }   // (no such switch here)
+    if (want.exact && !d && !opened.size && tries >= (want.quick ? 5 : 12) && document.readyState === 'complete') { fetch('__NO_CLICK__').catch(() => {}); return; }   // (no such switch here)
     if (tries < 25) setTimeout(pick, d === 'opened' ? 350 : 600);
   };
   // A button to press before it (an episode's season, whose episodes only show once it's chosen).
@@ -1163,7 +1172,15 @@ def _hidden_window(url, opts, title="Watch Anything"):
     try:
         # Off the screen rather than hidden: a hidden page counts as not being looked
         # at, and many players then never start (nor ask for their video).
-        return wv.create_window(title, url, width=1280, height=720, x=-10000, y=-10000, focus=False)
+        win = wv.create_window(title, url, width=1280, height=720, x=-10000, y=-10000, focus=False)
+        uid = getattr(win, "uid", None)
+        if uid is not None:
+            # (its own options, by the window itself: two windows of the same page opened at once
+            # - servers checked together - each keep theirs)
+            _by_window[uid] = opts
+            if _pending.get(url) is opts:
+                _pending.pop(url, None)
+        return win
     except Exception:  # noqa: BLE001
         _pending.pop(url, None)
         return None
@@ -1304,7 +1321,8 @@ def catch_video(url, timeout=30, click=None):
                                              0 if ".m3u8" in f[0].lower() or ".mpd" in f[0].lower() else 1,
                                              after.index(f)))
             return {"url": best[0], "headers": best[1], "subs": list(opts.get("subs") or []), "videos": [f[0] for f in found],
-                    "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where")}
+                    "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where"),
+                    "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at"))}
         finally:
             try:
                 win.destroy()

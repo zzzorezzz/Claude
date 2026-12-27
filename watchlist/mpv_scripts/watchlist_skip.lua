@@ -204,11 +204,15 @@ mp.observe_property("paused-for-cache", "bool", function(_, waiting)
         loading_stop()
     end
 end)
+local last_step = -10
 local function step(command, what)
-    if loading.busy then
-        mp.osd_message("Still loading - " .. what .. " in a moment", 1.5)
+    -- (pressed again and again within a moment, they'd only pile up: once is enough - but an
+    -- episode that's buffering or stuck can always be stepped past)
+    if mp.get_time() - last_step < 1.5 then
+        mp.osd_message("Already on the way to the " .. what, 1.5)
         return
     end
+    last_step = mp.get_time()
     mp.command(command)
 end
 -- A watch party's host moved to another episode: it's on its way (the app says when it's here).
@@ -229,7 +233,6 @@ local function stuck_hide()
     if stuck.shown then
         stuck.overlay:remove()
         mp.remove_key_binding("watchlist-other-source-key")
-        mp.remove_key_binding("watchlist-other-source-click")
     end
     stuck.shown = false
 end
@@ -252,16 +255,8 @@ local function stuck_box()
     stuck.overlay:update()
     if not stuck.shown then
         mp.msg.info("offered another source")
+        -- (T only: taking the mouse would turn every click - the timeline, the buttons - into a pause)
         mp.add_forced_key_binding("t", "watchlist-other-source-key", stuck_ask)
-        mp.add_forced_key_binding("MBTN_LEFT", "watchlist-other-source-click", function()
-            local mx, my = mp.get_mouse_pos()
-            local b = stuck.box
-            if b and mx >= b[1] and mx <= b[3] and my >= b[2] and my <= b[4] then
-                stuck_ask()
-            else
-                mp.command("cycle pause")            -- (a click anywhere else does what it always does)
-            end
-        end)
     end
     stuck.shown = true
 end
@@ -577,4 +572,82 @@ mp.observe_property("track-list/count", "number", function()
         subs_seen = n
         follow_sound()
     end
+end)
+
+-- The end of an episode. The player keeps a file open at its end (keep-open), so this says
+-- what happens: at the real end - its last two minutes, or 90% in - on to the next episode (or
+-- the player closes after the last); a video from a site that stops early - a seek into a part
+-- whose address has run out, the site dropping it - isn't the end: the app gets it again and
+-- it goes on from where it was. (Your own files and torrents move on, as they always did.)
+local function at_the_end(pos, dur)
+    return dur <= 0 or pos / dur >= 0.9 or (dur > 600 and dur - pos <= 120)
+end
+local function move_on()
+    mp.set_property_bool("pause", false)          -- (the next one plays, as it always did)
+    local count = mp.get_property_number("playlist-count", 1)
+    local at = mp.get_property_number("playlist-pos", 0)
+    if at + 1 < count then mp.command("playlist-next") else mp.command("quit") end
+end
+local early = { at = -1, times = 0 }
+-- (where it got to by playing, and where a seek was aimed: a video whose pieces fail jumps to
+-- its "end" at once, without playing there - a real end is played up to)
+local known = { last = nil, played = 0, dur = 0, target = nil }
+mp.register_event("start-file", function()
+    early.at, early.times = -1, 0
+    known.last, known.played, known.dur, known.target = nil, 0, 0, nil
+end)
+mp.observe_property("duration", "number", function(_, d)
+    if d and d > 0 then known.dur = d end
+end)
+mp.observe_property("time-pos", "number", function(_, t)
+    if not t then return end
+    if known.last and t >= known.last and t - known.last < 1.5 and not mp.get_property_bool("seeking") then
+        known.played = t
+        if known.target and t >= known.target and t - known.target < 3 then known.target = nil end
+    end
+    known.last = t
+end)
+mp.register_event("seek", function()
+    local t = mp.get_property_number("time-pos")
+    -- (the failed one's own jump to the end isn't where you were going)
+    if t and not (known.dur > 0 and t >= known.dur - 0.5) then known.target = t end
+end)
+mp.observe_property("eof-reached", "bool", function(_, eof)
+    if not eof then return end
+    local pos = known.target or known.played
+    local dur = known.dur
+    if at_the_end(pos, dur) or not from_site() then
+        move_on()
+        return
+    end
+    -- (the same place again and again: the site won't give it - say so rather than loop)
+    if math.abs(pos - early.at) < 20 then early.times = early.times + 1 else early.times = 1 end
+    early.at = pos
+    if early.times > 2 then
+        mp.osd_message("This part won't load from the site. Press S for another server, or > for the next episode.", 8)
+        return
+    end
+    mp.osd_message(string.format("The video stopped early - getting it again from %d:%02d…", math.floor(pos / 60), math.floor(pos % 60)), 4)
+    mp.commandv("script-message", "watchlist-early-end", tostring(pos))
+end)
+
+-- An episode that couldn't be opened at all (an address that ran out, a site that turned it
+-- away): the app finds it again - rather than the next one starting in its place.
+local opening = -1
+mp.register_event("start-file", function() opening = mp.get_property_number("playlist-pos", -1) end)
+mp.register_event("end-file", function(e)
+    if e.reason ~= "error" or opening < 0 then return end
+    local path = mp.get_property("playlist/" .. opening .. "/filename") or ""
+    if path:find("^https?://") and not path:find("^https?://127%.0%.0%.1:%d+/stream/") then
+        mp.commandv("script-message", "watchlist-open-failed", tostring(opening))
+    end
+end)
+
+-- Where you stopped: the first episode opens there (asked for before it loads, not a jump after).
+local first_start = tonumber(mp.get_opt("watchlist-start") or "")
+mp.add_hook("on_load", 50, function()
+    if first_start and first_start > 0 then
+        mp.set_property("file-local-options/start", tostring(first_start))
+    end
+    first_start = nil
 end)

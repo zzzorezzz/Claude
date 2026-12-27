@@ -985,6 +985,27 @@ def _names_another(href, own_words):
     return len(words) >= 2 and not (set(words) & set(own_words))
 
 
+def _slug_words(url):
+    """The words of an address's last part ("/watch/abc/death-note-rewrite" -> death, note, rewrite),
+    without an episode's number and the site's own words."""
+    last = urllib.parse.unquote(urllib.parse.urlsplit(url or "").path.rstrip("/").split("/")[-1].lower())
+    return {w for w in re.split(r"[^a-z0-9]+", re.split(r"[-_]?(?:episode|ep)[-_]?\d", last)[0])
+            if len(w) >= 3 and w.isalpha() and w not in _GENERIC_WORDS}
+
+
+def _browser_error(address):
+    """Whether a hidden browser's page is its own error page (the site couldn't be reached)."""
+    return str(address or "").startswith(("chrome-error:", "edge-error:", "about:neterror", "data:text/html,chromewebdata"))
+
+
+def _another_of_it(href, entry_url):
+    """Whether a link is to another title named after this one - its sequel, spin-off, recap
+    ("death-note-rewrite" from "death-note"): its address has the title's words and more."""
+    own, theirs = _slug_words(entry_url), _slug_words(href)
+    # (its own dub, its uncensored cut, its "full" page aren't another title)
+    return bool(own) and own <= theirs and bool(theirs - own - {"dub", "sub", "raw", "uncensored", "full", "hd", "tv"})
+
+
 def pick_episode(eps, season, episode, absolute=None):
     """The page of an episode, from {(season or None, episode): url}."""
     if (season, episode) in eps:
@@ -1043,12 +1064,18 @@ def cloudflare_check(text):
 
 
 def _exists(url, referer=""):
-    """False only when the site says there's no such page (404 / 410)."""
+    """False when the site says there's no such page (404 / 410), or sends it elsewhere: to its
+    home page, or to another episode or the title's page (an episode not out yet - "/ep-9" taken
+    to the first episode)."""
     try:
-        fetch(url, referer=referer, limit=4096, timeout=8)
+        _, final = fetch(url, referer=referer, limit=4096, timeout=8)
     except ScrapeError as e:
         return not re.search(r"\b(404|410)\b", str(e))
-    return True
+    asked, landed = urllib.parse.urlsplit(url), urllib.parse.urlsplit(final or url)
+    if asked.path.strip("/") and not landed.path.strip("/"):
+        return False
+    n = episode_in(url)
+    return not (n and episode_in(final or url) != n)
 
 
 def tmdb_id(item):
@@ -1215,6 +1242,23 @@ def _anikoto_episode_links(page_url, text):
     return out
 
 
+_LISTINGS = {}
+
+
+def _anikoto_listing(origin, show, referer):
+    """An AnikotoTV title's episode catalog (its ajax answer), read once a few minutes - each
+    episode's servers are looked up in it, more than once for one play. Raises ScrapeError / ValueError."""
+    key = (origin, show)
+    got = _LISTINGS.get(key)
+    if got and time.time() - got[0] < 300:
+        return got[1]
+    listing = json.loads(fetch(f"{origin}/ajax/episode/list/{show}", referer=referer, xhr=True)[0])
+    _LISTINGS[key] = (time.time(), listing)
+    for old in [k for k, v in _LISTINGS.items() if time.time() - v[0] > 600]:
+        _LISTINGS.pop(old, None)
+    return listing
+
+
 def _anikoto_servers(page_url, text):
     """An AnikotoTV episode's Sub / Dub server buttons, as HTML the stream finder
     knows ("" when it isn't such a page). The watch page fills them in later by
@@ -1225,7 +1269,7 @@ def _anikoto_servers(page_url, text):
         return ""
     origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(page_url))
     try:
-        listing = json.loads(fetch(f"{origin}/ajax/episode/list/{show.group(1)}", referer=page_url, xhr=True)[0])
+        listing = _anikoto_listing(origin, show.group(1), page_url)
         ids = re.search(r"<a\b[^>]*\bdata-num=[\"']" + num.group(1) + r"[\"'][^>]*\bdata-ids=[\"']([^\"']+)",
                         str(listing.get("result") or ""), re.I)
         if not ids:
@@ -1487,12 +1531,11 @@ def qualities(url, headers=None):
     ([] for a single-quality stream or anything else)."""
     if ".m3u8" not in url.lower():
         return []
-    req = urllib.request.Request(safe_url(url), headers={"User-Agent": (headers or {}).get("User-Agent") or UA,
-                                               **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin") and v}})
+    h = {"User-Agent": (headers or {}).get("User-Agent") or UA,
+         **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin") and v}}
     try:
-        with urllib.request.urlopen(req, timeout=8, context=metadata.ssl_context()) as r:
-            text = r.read(512 * 1024).decode("utf-8", "replace")
-            base = r.geturl()
+        body, base = _read_once(url, h, 512 * 1024)
+        text = body.decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return []
     out, lines = [], text.splitlines()
@@ -1835,18 +1878,39 @@ def site_subtitles(urls, headers=None, pages=(), listed=()):
 BOM = bytes([0xEF, 0xBB, 0xBF])
 
 
+# A caught video's playlist, read once for the checks made of it one after another (is it
+# scrambled, how long is it, its master, its qualities): only while one video is looked at
+# (Scraper._catch_stream), never kept past it.
+_READS = threading.local()
+
+
+def _read_once(url, headers, limit, timeout=8):
+    """(body bytes, final address) of `url` asked for with `headers` - read again only when it
+    wasn't read for this video yet. Raises what urlopen raises."""
+    cache = getattr(_READS, "cache", None)
+    key = (url, tuple(sorted(headers.items())))
+    if cache is not None and key in cache and len(cache[key][0]) >= min(limit, cache[key][2]):
+        body, final, _ = cache[key]
+        return body[:limit], final
+    req = urllib.request.Request(safe_url(url), headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=metadata.ssl_context()) as r:
+        body, final = r.read(limit), r.geturl()
+    if cache is not None:
+        # (the whole of it read, or as much as was asked for: a later, longer read reads again)
+        cache[key] = (body, final, len(body) if len(body) < limit else limit + 1)
+    return body, final
+
+
 def scrambled_playlist(url, headers=None):
     """Whether an .m3u8 address answers with something that isn't a playlist (some
     sites' players unscramble theirs in the page). Unreadable counts as fine: the
     player gets to try."""
     if ".m3u8" not in url.lower():
         return False
-    req = urllib.request.Request(safe_url(url), headers={"User-Agent": (headers or {}).get("User-Agent") or UA,
-                                               **{k: v for k, v in (headers or {}).items()
-                                                  if k in ("Referer", "Origin", "Cookie") and v}})
+    h = {"User-Agent": (headers or {}).get("User-Agent") or UA,
+         **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin", "Cookie") and v}}
     try:
-        with urllib.request.urlopen(req, timeout=8, context=metadata.ssl_context()) as r:
-            head = r.read(64)
+        head = _read_once(url, h, 4 * 1024 * 1024)[0][:64]
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return False
     return not head.lstrip().removeprefix(BOM).startswith(b"#EXTM3U")
@@ -1854,12 +1918,10 @@ def scrambled_playlist(url, headers=None):
 
 def _playlist_head(url, headers=None):
     """The start of an HLS playlist ("" when it can't be read)."""
-    req = urllib.request.Request(safe_url(url), headers={"User-Agent": (headers or {}).get("User-Agent") or UA,
-                                               **{k: v for k, v in (headers or {}).items()
-                                                  if k in ("Referer", "Origin", "Cookie") and v}})
+    h = {"User-Agent": (headers or {}).get("User-Agent") or UA,
+         **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin", "Cookie") and v}}
     try:
-        with urllib.request.urlopen(req, timeout=8, context=metadata.ssl_context()) as r:
-            return r.read(8192).decode("utf-8", "replace")
+        return _read_once(url, h, 4 * 1024 * 1024)[0][:8192].decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return ""
 
@@ -1903,9 +1965,8 @@ def hls_length(url, headers=None):
 
     def read(u):
         try:
-            req = urllib.request.Request(safe_url(u), headers=req_headers)
-            with urllib.request.urlopen(req, timeout=10, context=metadata.ssl_context()) as r:
-                return r.read(4 * 1024 * 1024).decode("utf-8", "replace"), r.geturl()
+            body, final = _read_once(u, req_headers, 4 * 1024 * 1024, timeout=10)
+            return body.decode("utf-8", "replace"), final
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             return "", u
     text, final = read(url)
@@ -2301,19 +2362,31 @@ class Scraper:
     def _note(self, text):
         self.log.append(text)
 
-    def _read(self, url, enough, referer=""):
-        """A page as (text, address): read as it is, and when that isn't `enough`
-        (nothing found that's needed), after its JavaScript has run. Raises ScrapeError
+    def _read(self, url, enough, referer="", got=None):
+        """A page as (text, address): read as it is (`got`: read already), and when that isn't
+        `enough` (nothing found that's needed), after its JavaScript has run. Raises ScrapeError
         only when the site shows a Cloudflare check instead of the page."""
-        try:
-            text, final = fetch(url, referer=referer)
-        except ScrapeError as e:
-            text, final = "", url
-            self._note(f"Couldn't read {url} ({e})")
+        if got is not None:
+            text, final = got
+        else:
+            try:
+                text, final = fetch(url, referer=referer)
+            except ScrapeError as e:
+                text, final = "", url
+                self._note(f"Couldn't read {url} ({e})")
         if enough(parse(text, final)) or not self._renderer():
             return text, final
         self._note(f"Nothing usable in {final} as it is - reading it after its scripts have run")
         got = self._renderer()(url)
+        if got and (_browser_error(got[1]) or (len(got[0]) < 3000 and not enough(parse(got[0], got[1])))):
+            # (the browser's own error page - the connection dropped - or a page still blank:
+            # once more before giving up on it)
+            again = self._renderer()(url)
+            if again and not _browser_error(again[1]) and (_browser_error(got[1]) or enough(parse(again[0], again[1]))):
+                got = again
+        if got and _browser_error(got[1]):
+            self._note(f"The hidden browser couldn't open {url}")
+            return text, final
         if got:
             if cloudflare_check(got[0]):
                 raise ScrapeError("the site shows a Cloudflare check (\"Verify you are human\") instead of this page: "
@@ -2396,8 +2469,13 @@ class Scraper:
                 # Results the site only shows with JavaScript (the page as it is may hold
                 # nothing but its menus: "Trending", "Schedule"...).
                 got = self._renderer()(url, cards=True)
+                shown = candidates(parse(got[0], got[1]), got[1]) if got and not _browser_error(got[1]) else []
+                if not shown:
+                    # (a hidden browser just started, or a page that answered with its error page:
+                    # its results are often there the second time)
+                    got = self._renderer()(url, cards=True)
+                    shown = candidates(parse(got[0], got[1]), got[1]) if got and not _browser_error(got[1]) else []
                 if got:
-                    shown = candidates(parse(got[0], got[1]), got[1])
                     if shown:
                         known = {c["url"] for c in shown}
                         found = shown + [c for c in found if c["url"] not in known]
@@ -2701,15 +2779,23 @@ class Scraper:
 
     def _episodes(self, entry_url, fresh=False):
         """{(season, episode): url} on a title's page (following its Watch link if needed)."""
-        text, final = self._read(entry_url, lambda p: bool(episode_links(p) or watch_links(p, entry_url)))
-        page = parse(text, final)
-        eps = episode_links(page)
         # AnikotoTV - and the many sites built like it (anichi, animesogo, hianimez...) - loads its
         # complete episode catalog asynchronously. The initial watch page otherwise contains only a
         # handful of current server/mirror controls, which looks like a six-episode series.
         def anikoto_id(page_text):
             return (re.search(r"\bdata-anime-id=[\"'](\d+)[\"']", page_text, re.I)
                     or re.search(r"\bid=[\"'](?:watch-main|wrapper|main-wrapper)[\"'][^>]*\bdata-id=[\"'](\d+)[\"']", page_text, re.I))
+        try:
+            raw = fetch(entry_url)
+        except ScrapeError as e:
+            raw = ("", entry_url)
+            self._note(f"Couldn't read {entry_url} ({e})")
+        if anikoto_id(raw[0]):
+            text, final = raw                    # (its catalog comes from one quick request: no hidden browser)
+        else:
+            text, final = self._read(entry_url, lambda p: bool(episode_links(p) or watch_links(p, entry_url)), got=raw)
+        page = parse(text, final)
+        eps = episode_links(page)
         show = anikoto_id(text)
         if not show and len(eps) < 12:
             # (a page without the id - hianimez's title page: its watch page, named like it, has it)
@@ -2729,9 +2815,7 @@ class Scraper:
                              if re.search(r"/watch/" + re.escape(slug) + r"(?:/|$)", x["href"])), "")
             parts = urllib.parse.urlsplit(final)
             try:
-                payload = fetch(f"{parts.scheme}://{parts.netloc}/ajax/episode/list/{show.group(1)}",
-                                referer=base, xhr=True)[0] if base else ""
-                rows = json.loads(payload) if payload else {}
+                rows = _anikoto_listing(f"{parts.scheme}://{parts.netloc}", show.group(1), base) if base else {}
                 catalog = _anikoto_episode_links(base, str(rows.get("result") or rows.get("html") or "")) if isinstance(rows, dict) else {}
                 if len(catalog) > len(eps):
                     eps = catalog
@@ -2741,8 +2825,8 @@ class Scraper:
         if not eps:
             own_words = {t for t in _own_tokens(entry_url) if t.isalpha()}
             for link in watch_links(page, final):
-                if _names_another(link, own_words):
-                    continue                         # (another title's "Watch" - a recommendation)
+                if _names_another(link, own_words) or _another_of_it(link, entry_url) or link.split("#")[0] == final.split("#")[0]:
+                    continue                         # (another title's "Watch" - a recommendation, a sequel - or itself)
                 t2, f2 = self._read(link, lambda p: bool(episode_links(p)), referer=final)
                 eps = episode_links(parse(t2, f2))
                 if eps:
@@ -2751,6 +2835,10 @@ class Scraper:
         if len(eps) == 1:
             # One episode link on a title's page is often only its "Watch now" (episode 1): the
             # list is on the episode's page (AnimeX, anv.to).
+            only = next(iter(eps.values()))
+            if _another_of_it(only, entry_url):
+                eps = {}                         # (another title's - its sequel's, spin-off's - not an episode of this one)
+        if len(eps) == 1:
             only = next(iter(eps.values()))
             try:
                 t2, f2 = self._read(only, lambda p: len(episode_links(p)) > 1, referer=final)
@@ -2803,7 +2891,10 @@ class Scraper:
         if item.get("seasons") and season and season > 1:
             absolute = sum(s.get("episodes") or 0 for s in item["seasons"] if 0 < s["number"] < season) + episode
         url, eps, final = self._episode_on(site, item, entry, tv_season, season, episode, absolute)
-        if not url and not entry.get("pinned") and not entry.get("confirmed"):
+        from . import webtools
+        # (another result tried for a missing episode only for what you asked for: the background's
+        # look-ahead - an episode not out yet - never moves the title to its dub's or sequel's page)
+        if not url and not entry.get("pinned") and not entry.get("confirmed") and not getattr(webtools._here, "background", False):
             # (a result as good as it - the same name, another season or year - may be the one with it)
             floor = max(MATCH_TO_PLAY, (entry.get("score") or 0) - 8)
             for alt in others:
@@ -3055,7 +3146,10 @@ class Scraper:
         mem = self.remembered(item["id"], site) or {}
         cache_key = f"{page_key}|{prefs.get('kind', '')}|{prefs.get('label', '')}"
         hit = (mem.get("videos") or {}).get(cache_key)
-        if hit and not skip and not fresh and time.time() - hit.get("at", 0) < VIDEO_FOR:
+        if hit and not skip and not fresh and time.time() - hit.get("at", 0) < VIDEO_FOR \
+                and (time.time() - hit.get("at", 0) < 300
+                     or not refused(hit["url"], dict(hit.get("headers") or {}, Referer=hit.get("referer") or ""))):
+            # (one found more than a few minutes ago is checked first: its address may have run out)
             out.update({k: hit.get(k) for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")})
             out["cached"] = True
             self._note(f"Used the video found a few minutes ago: {hit['url']}")
@@ -3084,14 +3178,19 @@ class Scraper:
             # Sub: chosen on the page too when it has a switch for it (a player that remembers
             # the last choice made there would start with the dub after one was played) - an
             # anime's: a show's or film's page has no Sub to press (and looking for one is slow).
-            switch = None if auto_url != page_url or not anime else {"id": "switch:sub", "label": "Sub", "kind": "sub",
-                                                                     "url": "", "how": "click", "exact": True, "quick": True}
+            # (a site found before to have no Sub to press isn't looked over for one again: seconds each time)
+            site_prefs = self.memory.setdefault("_sites", {}).setdefault(site["url"], {})
+            switch = None if auto_url != page_url or not anime or site_prefs.get("no_sub_switch") else {
+                "id": "switch:sub", "label": "Sub", "kind": "sub", "url": "", "how": "click", "exact": True, "quick": True}
             if press:
                 label, _, first = press.partition("|")
                 switch = {"id": "episode", "label": label, "kind": "", "url": "", "how": "click", "exact": True}
                 if first:
                     switch["first"] = first           # (its season's button, pressed before it)
             got = self._catch_stream(auto_url, switch)
+            if switch and switch["id"] == "switch:sub" and (getattr(self._here, "last_catch", None) or {}).get("no_click"):
+                site_prefs["no_sub_switch"] = True       # (none on this site's pages: not looked for again)
+                self._save()
             if not got and switch and switch["id"] == "switch:sub":
                 # (pressing its Sub got nothing: the page as it plays by itself - Sub, on most sites)
                 switch = None
@@ -3106,8 +3205,8 @@ class Scraper:
                 if got.get("servers"):
                     out["streams"], playing = clicked_streams(got["servers"])
                     out["stream"] = out["stream"] or playing
-                out["qualities"] = [{k: q[k] for k in ("label", "height", "url")}
-                                    for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
+                out["qualities"] = got["qualities"] if "qualities" in got else [
+                    {k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
                 videos = {k: v for k, v in (mem.get("videos") or {}).items()
                           if time.time() - v.get("at", 0) < VIDEO_FOR}
                 videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
@@ -3117,8 +3216,16 @@ class Scraper:
         if asked and asked[0].startswith("click|") and self._catcher():
             text, final = "", page_url            # (pressed in the page's player: nothing to read first)
         else:
-            text, final = self._read(page_url, lambda p: bool(streams(p) or videos_in(p, "")))
-        text += _anikoto_servers(final, text)          # (AnikotoTV's, and sites built like it: "" elsewhere)
+            # (the page as it is, with the servers AnikotoTV - and sites built like it - fill in by
+            # two quick requests: read after its scripts have run only when that has nothing)
+            try:
+                text, final = fetch(page_url)
+            except ScrapeError:
+                text, final = "", page_url
+            text += _anikoto_servers(final, text)
+            if not (streams(parse(text, final)) or videos_in(parse(text, final), "")):
+                text, final = self._read(page_url, lambda p: bool(streams(p) or videos_in(p, "")))
+                text += _anikoto_servers(final, text)          # (AnikotoTV's, and sites built like it: "" elsewhere)
         page = parse(text, final)
         found = order_streams([x for x in streams(page) if not _trailer(x.get("url") or "")
                                and not re.fullmatch(r"(?:www\.)?(?:youtube\.com|youtu\.be)|trailers?", x["label"].strip(), re.I)
@@ -3168,7 +3275,8 @@ class Scraper:
             if got.get("servers") and not out["streams"]:
                 out["streams"], playing = clicked_streams(got["servers"])
                 out["stream"] = out["stream"] or playing
-            out["qualities"] = [{k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
+            out["qualities"] = got["qualities"] if "qualities" in got else [
+                {k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
             videos = {k: v for k, v in (mem.get("videos") or {}).items() if time.time() - v.get("at", 0) < VIDEO_FOR}
             videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
             self._remember(item["id"], site, videos=videos)
@@ -3341,6 +3449,7 @@ class Scraper:
             finally:
                 webtools.unwanted(None)
                 webtools.clean_next(False)
+            self._here.last_catch = caught
             moved = went_elsewhere(asked, (caught or {}).get("where")) if caught and caught.get("url") else None
             if not moved or clean:
                 break
@@ -3357,6 +3466,22 @@ class Scraper:
             return None
         headers = caught.get("headers") or {}
         self._note(f"Caught the video its player asked for: {caught['url']}")
+        # Its subtitles - every language its player loaded or was told of, and those its pages
+        # name - looked for while it's checked (not after).
+        subs_found = {}
+        subs_job = threading.Thread(target=webtools.carried(lambda: subs_found.update(subs=site_subtitles(
+            caught.get("subs") or [], dict(headers, Referer=headers.get("Referer") or page_url),
+            pages=(page_url, headers.get("Referer")), listed=caught.get("listed") or ()))), daemon=True)
+        subs_job.start()
+        _READS.cache = {}
+        try:
+            return self._check_caught(caught, headers, page_url, subs_job, subs_found)
+        finally:
+            _READS.cache = None
+
+    def _check_caught(self, caught, headers, page_url, subs_job, subs_found):
+        """A caught video checked (not another episode's, not scrambled, not refused, not an ad,
+        its whole playlist): what _catch_stream gives, or None."""
         if caught["url"] in (getattr(self._here, "taken", None) or ()):
             self._note("  ...but it's the video another episode played (the page went to that episode): not this one")
             return None
@@ -3386,13 +3511,16 @@ class Scraper:
             if video in (getattr(self._here, "taken", None) or ()):
                 self._note("  ...but that's the video another episode played: not this one")
                 return None
-        # Its subtitles: every language its player loaded or was told of, and those its pages name.
-        subs = site_subtitles(caught.get("subs") or [], dict(headers, Referer=headers.get("Referer") or page_url),
-                              pages=(page_url, headers.get("Referer")), listed=caught.get("listed") or ())
+        referer = headers.get("Referer") or page_url
+        found_qualities = [{k: q[k] for k in ("label", "height", "url")}
+                           for q in qualities(video, {k: v for k, v in headers.items() if k != "Referer"} | {"Referer": referer})]
+        subs_job.join(20)
+        subs = subs_found.get("subs") or []
         self._note(f"  ...its subtitles: {', '.join(x['label'] for x in subs) or 'none'}")
-        return {"url": video, "referer": headers.get("Referer") or page_url,
+        return {"url": video, "referer": referer,
                 "headers": {k: v for k, v in headers.items() if k != "Referer"},
-                "subtitle": subs[0]["url"] if subs else "", "subtitles": subs, "servers": caught.get("servers") or []}
+                "subtitle": subs[0]["url"] if subs else "", "subtitles": subs, "servers": caught.get("servers") or [],
+                "qualities": found_qualities}
 
     def episode_servers(self, found):
         """Every server of the episode's page found ([{"id", "label", "kind"}]): those found with it,
