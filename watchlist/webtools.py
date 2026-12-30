@@ -767,16 +767,27 @@ def disguised_sub(url, mime, pictures):
             and url not in pictures and len(pictures) < 40)
 
 
-def carried(fn):
+def carried(fn, stop=None):
     """`fn` for another thread (a pool's) that looks things up as this one does: in the background,
-    when this one is."""
+    when this one is. `stop` (an Event): set once it isn't needed any more - its hidden pages
+    close then, for something that is (as this thread's own, when that's called off)."""
     behind = getattr(_here, "background", False)
+    stops = getattr(_here, "stops", ()) + ((stop,) if stop is not None else ())
 
     def run(*args, **kwargs):
         if behind:
             _here.background = True
-        return fn(*args, **kwargs)
+        _here.stops = stops
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _here.stops = ()
     return run
+
+
+def stopped():
+    """Whether what this thread is looking for isn't needed any more (carried)."""
+    return any(s.is_set() for s in getattr(_here, "stops", ()))
 
 
 @contextlib.contextmanager
@@ -977,6 +988,7 @@ def _hook(opts, core):
     from . import droidweb
     from Microsoft.Web.WebView2.Core import CoreWebView2WebResourceContext
     catch = opts.get("catch")
+    opts["core"] = core
     if opts.get("hidden"):
         # (a hidden window - finding a video, reading a page - is never heard: a page that plays
         # by itself as it's read would otherwise play its sound out loud)
@@ -1168,6 +1180,7 @@ def watch_window(url, job, at=None):
     win = wv.create_window("Find the video - Watch Anything", url, width=w, height=h, x=x, y=y, background_color="#0d0f1a")
     try:
         win.events.closed += job.closed
+        win.events.closed += lambda: _by_window.pop(getattr(win, "uid", None), None)
         win.events.loaded += lambda: setattr(job, "page", win.get_current_url() or job.page)
     except Exception:  # noqa: BLE001
         pass
@@ -1182,6 +1195,24 @@ def watch_window(url, job, at=None):
                 pass
     threading.Thread(target=follow, daemon=True).start()
     return win.destroy
+
+
+def _stop_loading(win, opts):
+    """A page still waiting for something: as if you'd pressed Stop."""
+    try:
+        from System import Action
+        win.native.BeginInvoke(Action(opts["core"].Stop))
+    except Exception:  # noqa: BLE001 - another engine, or it's gone: waited for as before
+        pass
+
+
+def _close(win):
+    """A hidden window closed, and what was kept for it."""
+    try:
+        win.destroy()
+    except Exception:  # noqa: BLE001
+        pass
+    _by_window.pop(getattr(win, "uid", None), None)
 
 
 def _hidden_window(url, opts, title="Watch Anything"):
@@ -1219,12 +1250,16 @@ def render(url, timeout=20, settle=2.5, then=None, cards=False):
     if not can_render():
         return None
     with slot():
-        win = _hidden_window(url, {"adblock": True})
+        opts = {"adblock": True}
+        win = None if stopped() else _hidden_window(url, opts)
         if win is None:
             return None
         try:
-            if not win.events.loaded.wait(timeout):
-                return None
+            if not win.events.loaded.wait(timeout / 2):
+                # (one picture or script of it that never comes: the rest is there - loading stops, and it's read)
+                _stop_loading(win, opts)
+                if not win.events.loaded.wait(timeout / 2):
+                    return None
             if then:
                 start = win.get_current_url() or url
                 try:
@@ -1267,10 +1302,7 @@ def render(url, timeout=20, settle=2.5, then=None, cards=False):
         except Exception:  # noqa: BLE001 - the page or the window went away
             return None
         finally:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+            _close(win)
 
 
 def catch_video(url, timeout=30, click=None):
@@ -1307,7 +1339,7 @@ def catch_video(url, timeout=30, click=None):
     opts["catch"] = catch
 
     with slot():
-        win = _hidden_window(url, opts, "Finding the video…")
+        win = None if stopped() else _hidden_window(url, opts, "Finding the video…")
         if win is None:
             return None
         try:
@@ -1317,6 +1349,8 @@ def catch_video(url, timeout=30, click=None):
                 # (what turned out to be captions isn't the video)
                 return [f for f in found if f[0] not in (opts.get("subs") or [])]
             while time.time() < deadline:
+                if stopped():
+                    return None
                 got.wait(0.5)
                 if got.is_set():
                     time.sleep(1.2)         # a moment more: the playlist listing every quality often comes right after
@@ -1324,6 +1358,8 @@ def catch_video(url, timeout=30, click=None):
                                      or time.time() > deadline - timeout + 20):
                         break
                     got.clear()
+                if waited_enough(click, opts, videos(), deadline - timeout):
+                    break
                 if click and not opts.get("clicked_at") and videos() and (opts.get("no_click") or time.time() > deadline - timeout + 15):
                     break                   # the button wasn't found: what the page plays by itself
                 if not click and not videos() and opts.get("servers") and time.time() > deadline - timeout + 15:
@@ -1345,10 +1381,17 @@ def catch_video(url, timeout=30, click=None):
                     "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where"),
                     "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at"))}
         finally:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+            _close(win)
+
+
+def waited_enough(click, opts, found, since):
+    """A video was asked for and nothing better came: taken after 8 seconds (20 from the start when
+    a button was pressed for another: that one is still coming)."""
+    if not found:
+        return False
+    if click:
+        return bool(opts.get("clicked_at")) and time.time() > since + 20
+    return time.time() - found[0][2] > 8
 
 
 def pressed(click, opts, found):
@@ -1375,10 +1418,7 @@ def list_servers(url, timeout=24):
         try:
             return wait_for_servers(opts, url, timeout)
         finally:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001
-                pass
+            _close(win)
 
 
 def wait_for_servers(opts, url, timeout):

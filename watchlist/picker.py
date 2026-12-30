@@ -30,6 +30,7 @@ NOT_VIDEO = re.compile(r"\.(ts|m4s|aac|key|vtt|srt|mp3|m4a|ogg|oga|opus|wav|flac
 
 # The click tracker: each click on a button or link in the page is told to the app (an
 # address no site has), so the app knows what was pressed before a video came.
+from . import metadata  # noqa: E402
 from .webtools import PRESSED as CLICKED_ON  # noqa: E402
 TRACK_JS = r"""(() => {
   if (window.__wlTrack) return; window.__wlTrack = true;
@@ -125,7 +126,7 @@ def _describe(entry):
 
     def get(u, limit=2_000_000):
         req = urllib.request.Request(u, headers=dict(headers, Range=f"bytes=0-{limit - 1}"))
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=15, context=metadata.ssl_context()) as r:
             return r.read(limit), r.headers
     try:
         body, info = get(entry["url"])
@@ -232,7 +233,7 @@ def plays(entry, timeout=12):
 
     def get(u, limit):
         req = urllib.request.Request(u, headers=dict(headers, Range=f"bytes=0-{limit - 1}"))
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=metadata.ssl_context()) as r:
             return r.read(limit), (r.headers.get("Content-Type") or "").lower()
     try:
         url = entry["url"]

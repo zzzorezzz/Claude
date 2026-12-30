@@ -24,6 +24,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from . import metadata
+
 HOME = Path(tempfile.gettempdir()) / "watchanything-chromium"    # set to the app's data folder by the app
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/130.0.0.0 Safari/537.36")
@@ -106,14 +108,14 @@ def download_full():
     with _download:
         if _downloaded_full():
             return _downloaded_full()
-        with urllib.request.urlopen(CFT, timeout=30) as r:
+        with urllib.request.urlopen(CFT, timeout=30, context=metadata.ssl_context()) as r:
             info = json.loads(r.read())
         rows = info["channels"]["Stable"]["downloads"]["chrome"]
         url = next(x["url"] for x in rows if x["platform"] == _platform())
         dest = HOME / "chrome"
         dest.mkdir(parents=True, exist_ok=True)
         part = dest / "download.zip"
-        with urllib.request.urlopen(url, timeout=900) as r, open(part, "wb") as f:
+        with urllib.request.urlopen(url, timeout=900, context=metadata.ssl_context()) as r, open(part, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
         if sys.platform == "win32":
             with zipfile.ZipFile(part) as z:
@@ -185,14 +187,14 @@ def download(log=lambda *_: None):
         if _downloaded():
             return _downloaded()
         log("Getting the video finder (a small Chromium, once)…")
-        with urllib.request.urlopen(CFT, timeout=30) as r:
+        with urllib.request.urlopen(CFT, timeout=30, context=metadata.ssl_context()) as r:
             info = json.loads(r.read())
         rows = info["channels"]["Stable"]["downloads"]["chrome-headless-shell"]
         url = next(x["url"] for x in rows if x["platform"] == _platform())
         dest = HOME / "chromium"
         dest.mkdir(parents=True, exist_ok=True)
         part = dest / "download.zip"
-        with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as f:
+        with urllib.request.urlopen(url, timeout=600, context=metadata.ssl_context()) as r, open(part, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
         with zipfile.ZipFile(part) as z:
             for m in z.infolist():
@@ -628,6 +630,8 @@ def catch_video(url, timeout=30, click=None, open_page=None):
     if webtools.ADBLOCK:
         scripts.append(webtools.ADBLOCK_JS)
     with webtools.slot(_lock):
+        if webtools.stopped():
+            return None
         try:
             page = _opened(open_page, scripts, on_request, on_response)
         except (CDPError, OSError, ValueError, KeyError, StopIteration):
@@ -639,6 +643,8 @@ def catch_video(url, timeout=30, click=None, open_page=None):
             def videos():
                 return [f for f in found if f[0] not in opts["subs"]]
             while time.time() < deadline:
+                if webtools.stopped():
+                    return None
                 got.wait(0.5)
                 if got.is_set():
                     time.sleep(1.2)
@@ -646,6 +652,8 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                                      or time.time() > deadline - timeout + 20):
                         break
                     got.clear()
+                if webtools.waited_enough(click, opts, videos(), deadline - timeout):
+                    break
                 if click and not opts.get("clicked_at") and videos() and (opts.get("no_click") or time.time() > deadline - timeout + 15):
                     break
                 if not click and not videos() and opts.get("servers") and time.time() > deadline - timeout + 15:
@@ -697,6 +705,8 @@ def render(url, timeout=20, settle=2.5, open_page=None, then=None, cards=False):
     from . import webtools
     open_page = open_page or _chromium_page
     with webtools.slot(_lock):
+        if webtools.stopped():
+            return None
         try:
             page = _opened(open_page, [webtools.ADBLOCK_JS] if webtools.ADBLOCK else [])
         except (CDPError, OSError, ValueError, KeyError, StopIteration):

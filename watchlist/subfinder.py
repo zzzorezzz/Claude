@@ -8,6 +8,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from . import ai, library, metadata
 
@@ -55,12 +56,16 @@ def search(item, season=None, episode=None, lang="eng"):
             paths.append(f"{SEARCH}/query-{q}%20{episode:02d}/sublanguageid-{lang}")   # (anime often numbered on their own)
     out, seen = [], set()
     errors = []
-    for url in paths:
+
+    def ask(url):
         try:
-            rows = json.loads(_get(url) or b"[]")
+            return json.loads(_get(url) or b"[]")
         except (SubError, ValueError) as e:
             errors.append(str(e))
-            continue
+            return []
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(ask, paths))
+    for rows in answers:
         for r in rows if isinstance(rows, list) else []:
             sid = str(r.get("IDSubtitleFile") or "")
             if not sid or sid in seen or (r.get("SubFormat") or "srt").lower() not in ("srt", "ass", "ssa", "vtt"):
@@ -82,10 +87,17 @@ def _fits(c, item, season, episode):
     wanted = scrape.wanted_of(item, season)
     s = max(scrape.score(c["name"], wanted), scrape.score(re.sub(r"[._]", " ", c["release"]), wanted))
     years = [int(y) for y in re.findall(r"\b(19[2-9]\d|20[0-4]\d)\b", f"{c['release']} {c['name']}")] + ([c["year"]] if c.get("year") else [])
-    if item.get("year") and years:
+    series = item.get("format") == "series"
+    # (a show's later seasons came out in years of their own)
+    right = [y for y in (item.get("year"), scrape.season_year(item, season) if series else None) if y]
+    if right and years:
         # Another year is another title (Dune 1984, the live-action Death Note of 2015).
-        s += 10 if any(abs(y - int(item["year"])) <= 1 for y in years) else -50
+        s += 10 if any(abs(y - int(r)) <= 1 for y in years for r in right) else (-20 if series and (season or 1) > 1 else -50)
     if item.get("format") == "series":
+        m = re.search(r"\bs(\d{1,2})[\s._-]*e\d|\bseason[\s._-]*(\d{1,2})\b|\b(\d{1,2})x\d{1,3}\b", c["release"].lower())
+        theirs = int(next(g for g in m.groups() if g)) if m else c["season"]
+        if theirs and item.get("source") == "tmdb":
+            s += 15 if theirs == (season or 1) else -60        # (the same episode of another season)
         nums = {int(x) for x in re.findall(r"(?:e|ep|episode|-|\s)(\d{1,4})(?!\d|p\b)", c["release"].lower())}
         if c["episode"] == episode or episode in nums:
             s += 25

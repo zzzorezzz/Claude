@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import hlsfix, transcode
+from . import hlsfix, metadata, transcode
 
 TICKET_LIFE = 8 * 3600          # a ticket never works longer than this
 TICKET_IDLE = 2 * 3600          # ... nor this long after it was last used
@@ -280,7 +280,7 @@ def open_remote(url, headers, range_header=None, timeout=30):
     h = dict(headers or {})
     if range_header:
         h["Range"] = range_header
-    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
+    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout, context=metadata.ssl_context())
 
 
 def strip_picture(head):

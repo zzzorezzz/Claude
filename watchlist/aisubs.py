@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import transcode
+from . import metadata, transcode
 
 FIRST = 60                     # seconds in the first piece (lines show soon)
 PIECE = 300                    # ...and in each after it
@@ -93,7 +93,7 @@ def transcribe(provider, sound, translate=False, timeout=TIMEOUT):
                                  headers={"Authorization": f"Bearer {provider['key']}", "Content-Type": ctype,
                                           "User-Agent": "WatchAnything"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=metadata.ssl_context()) as r:
             data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):

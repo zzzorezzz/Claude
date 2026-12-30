@@ -282,7 +282,6 @@ class Torrents:
         self.port = 0                       # the app's local server, for stream links
         self.reading = {}                   # (hash, index) -> when a stream last read it
         self.buffers = {}                   # (hash, index) -> the pieces wanted before playing
-        self._idle = {}                     # a torrent nothing's chosen of -> since when
         self._pieces = {}                   # (hash, piece) -> bytes, from read_piece
         self._piece_cond = threading.Condition()
         self._dirty = False
@@ -1303,6 +1302,7 @@ class Torrents:
         uploading (sharing) in the background. It starts again when you play or
         ask for something it doesn't have yet."""
         now = time.time()
+        idle = self.__dict__.setdefault("_idle", {})        # (a torrent nothing's chosen of -> since when)
         for h, rec in self.records.items():
             handle = self.handles.get(h)
             if handle is None or rec.get("paused") or rec.get("done") or not rec.get("files"):
@@ -1313,12 +1313,12 @@ class Torrents:
             wanted = [f for f in rec["files"] if int(rec["priorities"].get(str(f["index"]), 0)) > 0]
             if not wanted:
                 # (nothing chosen of it yet: kept ready for a while - playing it starts faster - then it rests)
-                if now - self._idle.setdefault(h, now) < IDLE_STOP:
+                if now - idle.setdefault(h, now) < IDLE_STOP:
                     continue
             else:
-                self._idle.pop(h, None)
+                idle.pop(h, None)
             if all(self.complete(rec, f, progress) for f in wanted):
-                self._idle.pop(h, None)
+                idle.pop(h, None)
                 rec["done"] = True
                 handle.pause()
                 self._save_soon()

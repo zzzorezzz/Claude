@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from . import metadata
+
 PICTURES = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM", b"RIFF")
 _lock = threading.Lock()
 _streams = {}            # id -> {"headers", "at"}
@@ -29,14 +31,19 @@ def _headers(found_headers, referer):
 
 
 def _get(url, headers, limit=None, timeout=20):
+    return _got(url, headers, limit, timeout)[0]
+
+
+def _got(url, headers, limit=None, timeout=20):
+    """(the bytes, the address they really came from)."""
     req = urllib.request.Request(url, headers=dict(headers, **({"Range": f"bytes=0-{limit - 1}"} if limit else {})))
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(limit) if limit else r.read()
+    with urllib.request.urlopen(req, timeout=timeout, context=metadata.ssl_context()) as r:
+        return (r.read(limit) if limit else r.read()), r.geturl()
 
 
 def _open(url, headers, timeout=60):
     """The answer to read as it comes (read(n), close())."""
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout, context=metadata.ssl_context())
 
 
 def _uris(text):
@@ -52,7 +59,8 @@ def _uris(text):
 def _first_piece(url, headers):
     """The first piece of a video's playlist (the first variant's, for a master playlist)."""
     for _ in range(3):
-        text = _get(url, headers).decode("utf-8", "replace")
+        data, url = _got(url, headers)
+        text = data.decode("utf-8", "replace")
         if not text.lstrip().startswith("#EXTM3U"):
             return None
         lines = [x.strip() for x in text.splitlines() if x.strip() and not x.startswith("#")]
@@ -123,7 +131,7 @@ def open_piece(sid, url, base):
     try:
         head = r.read(65536)
         if head.lstrip()[:7] == b"#EXTM3U":
-            return _playlist(sid, url, base, head + r.read())
+            return _playlist(sid, getattr(r, "geturl", lambda: url)() or url, base, head + r.read())
     except BaseException:
         r.close()
         raise

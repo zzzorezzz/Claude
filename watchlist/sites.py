@@ -22,6 +22,7 @@ what's searched). Nothing else is built in: no site comes with the app.
 import base64
 import binascii
 import html.parser
+import http.client
 import json
 import math
 import re
@@ -136,7 +137,7 @@ def fetch(url, limit=MAX_PAGE, timeout=20):
             return data, r.geturl(), r.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
         raise SiteError(f"the site answered {e.code} {e.reason}") from e
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         raise SiteError(f"couldn't reach the site ({getattr(e, 'reason', e)})") from e
 
 

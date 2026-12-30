@@ -3152,6 +3152,7 @@ class App:
         it has the video; another that has it already is played if the first takes more than
         RACE_WAIT seconds longer (or doesn't have it). Only one is ever played."""
         results, cond = {}, threading.Condition()
+        stops = {site["id"]: threading.Event() for site in sites}
 
         def search(site):
             try:
@@ -3164,7 +3165,7 @@ class App:
                 results[site["id"]] = got
                 cond.notify_all()
         for site in sites:
-            threading.Thread(target=search, args=(site,), daemon=True).start()
+            threading.Thread(target=webtools.carried(search, stops[site["id"]]), args=(site,), daemon=True).start()
         first, other_since, deadline = sites[0]["id"], None, time.time() + 240
         # (Settings → Your own sites: whichever finds it first, or yours in order - the first
         # waited for while it's still looking, up to a minute and a half)
@@ -3186,6 +3187,9 @@ class App:
                     if found and other_since is None:
                         other_since = time.time()
                     cond.wait(0.25)
+        for sid, stop in stops.items():
+            if winner is None or sid != winner["id"]:
+                stop.set()                   # (their hidden pages close: the next episode's need them)
         if winner is not None:
             got = results[winner["id"]][1]
             self._online_linked(item, key, winner)

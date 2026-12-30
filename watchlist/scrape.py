@@ -55,6 +55,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 VIDEO_EXTS = ("m3u8", "mp4", "webm", "mkv", "mov", "m4v", "mpd")
 ENTRY_DAYS = 30          # a title's page on your site is remembered this long
 EPISODES_FOR = 3600      # its list of episodes is read again after this, when an episode is missing
+SUBS_WAIT = 8           # seconds an episode waits for its subtitles once its video is there
 VIDEO_FOR = 3 * 3600   # a video's address is reused this long (found again if the player refuses it)
 
 
@@ -329,10 +330,13 @@ def fetch(url, referer="", limit=MAX_PAGE, timeout=TIMEOUT, as_json=False, xhr=F
         with urllib.request.urlopen(req, timeout=timeout, context=metadata.ssl_context()) as r:
             data = r.read(limit)
             charset = r.headers.get_content_charset() or "utf-8"
-            return data.decode(charset, "replace"), r.geturl()
+            try:
+                return data.decode(charset, "replace"), r.geturl()
+            except LookupError:                  # (a charset no one knows: "utf8mb4")
+                return data.decode("utf-8", "replace"), r.geturl()
     except urllib.error.HTTPError as e:
         raise ScrapeError(f"the site answered {e.code} {e.reason}") from e
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         raise ScrapeError(f"couldn't reach the site ({getattr(e, 'reason', e)})") from e
 
 
@@ -397,7 +401,10 @@ class _Page(html.parser.HTMLParser):
         value = (value or "").strip()
         if not value or value.startswith(("javascript:", "data:", "blob:", "mailto:", "#", "about:")):
             return ""
-        return urllib.parse.urljoin(self.base, html.unescape(value))
+        try:
+            return urllib.parse.urljoin(self.base, html.unescape(value))
+        except ValueError:                       # ("https://[object Object]/x")
+            return ""
 
     def _ctx(self):
         return " ".join(c for _, c in self._stack[-5:] if c)
@@ -668,14 +675,47 @@ def _numbers(text, own=()):
     return {w for w in words[first:] if w.isdigit() and len(w) <= 3} | {h for h in hashed if h}
 
 
+def _own_years(names, year):
+    """The years that are part of a title's name ("Blade Runner 2049", "Wonder Woman 1984") - not
+    the year it came out, which sites put beside it."""
+    return {y for n in names for y in re.findall(r"\b(?:19|20)\d\d\b", n) if y != str(year or "")}
+
+
+# What a site adds to a name, and small words that tell no two titles apart.
+_BESIDE = {"watch", "online", "free", "hd", "full", "movie", "movies", "film", "tv", "series", "anime", "show", "the", "a", "an",
+           "episode", "episodes", "sub", "dub", "subbed", "dubbed", "english", "streaming", "stream", "season"}
+_TELLING = {"full", "free", "new", "x", "s"}     # (left out of a name's words, yet "Full House" isn't "House")
+
+
+def _plain_score(text, wanted):
+    """score for a title whose name is only numbers or words sites use for anything ("1917",
+    "24", "The 100", "Free!", "X"): the whole names have to be the same."""
+    year = str(wanted.get("year") or "")
+
+    def words(n):
+        all_ = library.norm(n).split()
+        own = [w for w in all_ if w not in _BESIDE and w != year]
+        return own or [w for w in all_ if w != year] or all_
+    mine = words(text)
+    for name in wanted["names"]:
+        if library.norm(text) == library.norm(name):
+            return 100
+        if not _base_words(name) and mine == words(name):
+            return 96
+    return 0
+
+
 def score(text, wanted):
     """0-100: how well a result's name fits the title."""
     if not text:
         return 0
     mine = [_fold(w) for w in _base_words(text)]
-    if not mine:
+    plain = _plain_score(text, wanted) if any(not _base_words(n) for n in wanted["names"]) else 0
+    if not mine and not plain:
         return 0
-    best = 0.0
+    best = float(plain)
+    years = _own_years(wanted["names"], wanted.get("year"))
+    said = set(re.findall(r"\b(?:19|20)\d\d\b", text))
     # (a decimal in the title's own name - "Burn the Witch 0.8" - is part of it, not a rating)
     own = {d for name in wanted["names"] for d in re.findall(r"(?<![\d.,])\d+[.,]\d+(?![\d.,])", name)}
     numbers = _numbers(text, own)
@@ -701,6 +741,13 @@ def score(text, wanted):
         # "Mob Psycho 100 II" is its season 2, already counted): another title.
         odd = (numbers ^ _numbers(name, own)) - {str(season or ""), str(wanted["season"] or "")}
         s -= min(50, 40 * len(odd))
+        # A year that's in the title's own name and not in this one: another film ("Blade Runner").
+        s -= 40 if years & set(re.findall(r"\b(?:19|20)\d\d\b", name)) - said else 0
+        # ("Full House" isn't "House": a word otherwise passed over, in one name only - unless it's
+        # the site's own "Full Episodes", "X online free")
+        told = {w for w in library.norm(re.sub(r"(?i)\bfull\s+(?:episodes?|movie|series|hd)|\b(?:online|for)\s+free|\bfree\s+(?:online|hd|stream\w*)",
+                                               " ", text)).split() if w in _TELLING}
+        s -= min(24, 14 * len(told ^ {w for w in library.norm(name).split() if w in _TELLING})) if mine and s > 0 else 0
         best = max(best, s)
     if best <= 0:
         return 0
@@ -2392,6 +2439,7 @@ class Scraper:
         self.can_catch = lambda: True
         self.ytdlp = ytdlp_video       # (a stand-in in tests)
         self._here = threading.local()
+        self._chosen = {}              # (title, site) -> how many times you chose its page there
         self.log = []                  # what the last search did, step by step (the site's Test)
 
     # Each search's own steps (several sites are searched at once).
@@ -2411,6 +2459,9 @@ class Scraper:
         render = self.render
 
         def safe(url, cards=False):
+            from . import webtools
+            if webtools.stopped():
+                raise ScrapeError("called off")      # (what it was for is found already)
             got = _with_cards(render, url) if cards else render(url)
             return got if got and isinstance(got[0], str) else None      # (a page that came back empty: not read)
         return safe
@@ -2483,6 +2534,7 @@ class Scraper:
 
     def unlink(self, item_id, site):
         """Forget what was found for a title on one site (a wrong match): it's searched again."""
+        self._begin(item_id, site, choose=True)
         if (self.memory.get(item_id) or {}).pop(site["id"], None) is not None:
             self._save()
 
@@ -2508,6 +2560,7 @@ class Scraper:
             queries.insert(1, f"{wanted['names'][0]} season {wanted['season']}")
 
         errors = []
+        clear = threading.Event()
 
         def one(q):
             url = search_url(site, q)
@@ -2527,12 +2580,12 @@ class Scraper:
                 text, final = "", url
             found = candidates(parse(text, final), final)
             weak = not found or max(score(n, wanted) for c in found for n in c["names"]) < 50
-            if weak and self._renderer():
+            if weak and self._renderer() and not clear.is_set():
                 # Results the site only shows with JavaScript (the page as it is may hold
                 # nothing but its menus: "Trending", "Schedule"...).
                 got = self._renderer()(url, cards=True)
                 shown = candidates(parse(got[0], got[1]), got[1]) if got and not _browser_error(got[1]) else []
-                if not shown:
+                if not shown and not clear.is_set():
                     # (a hidden browser just started, or a page that answered with its error page:
                     # its results are often there the second time)
                     got = self._renderer()(url, cards=True)
@@ -2547,18 +2600,25 @@ class Scraper:
 
         from . import webtools
         found, seen, asked = [], set(), []
-        with ThreadPoolExecutor(2) as pool:
+        pool = ThreadPoolExecutor(2)
+        try:
             for at in range(0, len(queries), 2):
                 batch = queries[at:at + 2]
                 asked += batch
-                for rows in pool.map(webtools.carried(one), batch):
-                    for r in rows:
+                going = [pool.submit(webtools.carried(one, clear), q) for q in batch]
+                for job in concurrent.futures.as_completed(going):
+                    for r in job.result():
                         if r["url"] not in seen:
                             seen.add(r["url"])
                             found.append(r)
-                ranked = best_entry(found, wanted)
-                if ranked and ranked[0]["score"] >= 85:
-                    break                       # (a clear match: the shorter names aren't needed)
+                    ranked = best_entry(found, wanted)
+                    if ranked and ranked[0]["score"] >= 85:
+                        clear.set()             # (a clear match: the other names aren't needed, nor waited for)
+                        break
+                if clear.is_set():
+                    break
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         if not found and errors and len(errors) == len(asked):
             raise ScrapeError(f"{site['name']}: {errors[0]}")
         ranked = best_entry(found, wanted)
@@ -2774,12 +2834,15 @@ class Scraper:
         want = item.get("year")
         if not want:
             return None
+        # (a year that's part of the title's name says nothing about when this one came out)
+        own = _own_years([n for n in [item.get("title"), item.get("original_title"), *(item.get("aliases") or [])] if n], want)
+        in_name = lambda c: [y for y in re.findall(r"\b(19[2-9]\d|20[0-4]\d)\b", c["name"]) if y not in own]  # noqa: E731
 
         def fits(c):
             """True / False for a result that says its year, None for one that doesn't. A year in
             its name sets it apart from one named alike ("X (2026)": exactly that year); a year
             the site shows beside it may be a year out."""
-            named = re.findall(r"\b(19[2-9]\d|20[0-4]\d)\b", c["name"])
+            named = in_name(c)
             if named:
                 return int(named[0]) == int(want)
             return abs(int(c["year"]) - int(want)) <= 1 if str(c.get("year") or "").isdigit() else None
@@ -2789,7 +2852,7 @@ class Scraper:
             return left[0]
 
         def year_of(c):
-            named = re.findall(r"\b(19[2-9]\d|20[0-4]\d)\b", c["name"])
+            named = in_name(c)
             got = named[0] if named else str(c.get("year") or "")
             return int(got) if got.isdigit() else None
         # (each says its year - beside it, in its name or on its page: a show's seasons a year apart,
@@ -2819,7 +2882,21 @@ class Scraper:
             return None
         return max(score(n, wanted) for n in names) >= 40
 
+    def _begin(self, item_id, site, choose=False):
+        """A look-up of a title on a site starts here (what it writes down counts only as long as you
+        haven't chosen otherwise meanwhile: _remember). `choose`: it's you choosing, now."""
+        key = (item_id, site["id"])
+        with self.lock:
+            if choose:
+                self._chosen[key] = self._chosen.get(key, 0) + 1
+            mine = self._here.__dict__.setdefault("begun", {})
+            mine[key] = self._chosen.get(key, 0)
+
     def _remember(self, item_id, site, **patch):
+        begun = self._here.__dict__.get("begun") or {}
+        key = (item_id, site["id"])
+        if key in begun and begun[key] != self._chosen.get(key, 0):
+            return                           # (you chose the title on that site while this was looking)
         with self.lock:
             sites = self.memory.setdefault(item_id, {})
             mem = sites.get(site["id"])
@@ -2836,6 +2913,8 @@ class Scraper:
         if got and time.time() - got[0] < 300:
             return got[1]
         out = self._episodes(url)
+        for old in [k for k, v in list(memo.items()) if time.time() - v[0] > 300]:
+            memo.pop(old, None)
         memo[url] = (time.time(), out)
         return out
 
@@ -2928,6 +3007,9 @@ class Scraper:
                 eps[(int(a) if a else None, int(b))] = url
             return {"eps": eps, "final": got.get("final") or entry["url"], "itself": got.get("itself"), "cached": True}
         eps, final, page, text = self._episodes(entry["url"])
+        if not eps and len((text or "").strip()) < 200:
+            self._here.unsure = True         # (it didn't answer just now: a guess may play, but isn't kept)
+            return {"eps": {}, "final": final, "itself": False, "cached": False}
         if eps and len(eps) < 5 and min(n for _, n in eps) > 3:
             eps = {}            # a few numbered links (related films, "Movie 2"...) aren't an episode list
         itself = not eps and bool(re.search(r"(?:^|&)ep=", urllib.parse.urlsplit(final).query)
@@ -2941,6 +3023,8 @@ class Scraper:
         """(page url of the episode or film, entry, others)."""
         movie = item.get("format") == "movie" or library.item_kind(item) == "movie"
         tv_season = season if item.get("source") == "tmdb" and item.get("format") == "series" else None
+        self._begin(item["id"], site, choose=bool(pin))
+        self._here.unsure = False
         entry, others = self._entry(site, item, tv_season, pin)
         if movie:
             return self._movie_page(site, item, entry), entry, others
@@ -2978,9 +3062,10 @@ class Scraper:
         if not url:
             raise ScrapeError(f"episode {episode} wasn't found on {site['name']}'s page for {entry['name']}"
                               + (f" (it lists {len(eps)} episodes)" if eps else ""), page=final)
-        cached = dict(cached)
-        cached[key] = url
-        self._remember(item["id"], site, episodes=cached)
+        if not getattr(self._here, "unsure", False):
+            # (added to what's there now: another episode's may have been found meanwhile)
+            now = dict((self.remembered(item["id"], site) or {}).get("episodes") or {}) if cached else {}
+            self._remember(item["id"], site, episodes=dict(now, **{key: url}))
         return url, entry, others
 
     def _episode_on(self, site, item, entry, tv_season, season, episode, absolute, fallback=True):
@@ -3000,9 +3085,19 @@ class Scraper:
         for fresh in (False, True):
             idx = self._episode_index(site, item, entry, tv_season, fresh=fresh)
             eps, final = idx["eps"], idx["final"]
-            url = pick_episode(eps, want_season, episode, absolute) or pick_episode(eps, None, episode, absolute)
+            # (the whole show's page - named as the show, no season, part or arc - whose list goes on past
+            # this season's episodes: it counts on through the seasons, season 2's 3rd is its 64th)
+            whole = not _season_of_text(entry.get("name") or "") and not re.search(
+                r"\b(?:arc|part|cour|season|saga|chapter|final)\b", entry.get("name") or "", re.I)
+            here = next((s.get("episodes") or 0 for s in item.get("seasons") or [] if s.get("number") == season), 0)
+            counts_on = bool(tv_season and season > 1 and absolute and whole and here and eps
+                             and all(s is None for s, _ in eps) and max(n for _, n in eps) > here)
+            if counts_on:
+                url = eps.get((None, absolute))
+            else:
+                url = pick_episode(eps, want_season, episode, absolute) or pick_episode(eps, None, episode, absolute)
             if not url and eps:
-                url = derive_episode(eps, episode)      # a list that shows only some (1-50 of 500)
+                url = derive_episode(eps, absolute if counts_on else episode)      # a list that shows only some (1-50 of 500)
                 if url and not _exists(url, final):
                     url = None
             if not url and eps and tv_season is not None:
@@ -3031,9 +3126,7 @@ class Scraper:
                 if tv_season is not None and tid and re.search(rf"(?<!\d){tid}(?!\d)", final):
                     url = _with_se(final, season, episode)
                 else:
-                    # (the whole show's page - named as the show, no season, part or arc - counts on)
-                    whole = not _season_of_text(entry.get("name") or "") and not re.search(
-                        r"\b(?:arc|part|cour|season|saga|chapter|final)\b", entry.get("name") or "", re.I)
+                    # (the whole show's page counts on)
                     n = absolute if tv_season is not None and absolute and whole and season > 1 else episode
                     url = _with_ep(final, n)
                 watch = _tmdb_watch(entry["url"], item, season, episode)
@@ -3060,6 +3153,7 @@ class Scraper:
         if not got or (not asked and (got.get("pinned") or got.get("confirmed") or (mark and got.get("told")))):
             return None
         if mark:
+            self._begin(item["id"], site)
             entries = dict(mem.get("entries") or {})
             entries[key] = dict(got, told=True)
             self._remember(item["id"], site, entries=entries)
@@ -3071,6 +3165,7 @@ class Scraper:
 
     def confirm_entry(self, item, site, season=None):
         """You said the title found on a site is the right one: kept (like one you chose)."""
+        self._begin(item["id"], site)
         mem = self.remembered(item["id"], site) or {}
         key = str(season if item.get("source") == "tmdb" and item.get("format") == "series" else "")
         entries = dict(mem.get("entries") or {})
@@ -3080,6 +3175,7 @@ class Scraper:
 
     def pin_entry(self, item, site, url):
         """The title on a site, chosen by you (its episodes are matched again)."""
+        self._begin(item["id"], site, choose=True)
         mem = self.remembered(item["id"], site) or {}
         name = next((c["name"] for c in mem.get("others") or [] if c["url"] == url), url)
         entries = {k: dict(v, url=url, name=name, pinned=True, at=time.time()) for k, v in (mem.get("entries") or {}).items()}
@@ -3091,6 +3187,7 @@ class Scraper:
         on (its page lists the others), and its address the way to every other episode -
         "/ep-3", "?ep=3", "/3" with the episode's number, counted as the site counts them
         (one that numbers on through the seasons: 16 for the second season's third)."""
+        self._begin(item["id"], site, choose=True)
         mem = self.remembered(item["id"], site) or {}
         tv_season = season if item.get("source") == "tmdb" and item.get("format") == "series" else None
         key = str(tv_season or "")
@@ -3118,6 +3215,7 @@ class Scraper:
 
     def set_episode(self, item, site, season, episode, url):
         """An episode's page, given by you."""
+        self._begin(item["id"], site)
         mem = self.remembered(item["id"], site) or {}
         tv_season = season if item.get("source") == "tmdb" and item.get("format") == "series" else None
         cached = dict(mem.get("episodes") or {})
@@ -3138,6 +3236,7 @@ class Scraper:
                 text, final = self._read(url, lambda p: bool(watch_links(p, url)))
             except ScrapeError:
                 text, final = "", url
+            unread = len((text or "").strip()) < 200
             page = parse(text, final)
             mine = [x["href"] for x in page.links if _same_site(x["href"], final) and "/watch" in x["href"]
                     and (not tid or tid in x["href"]) and not _NOT_WATCH.search(x["text"] or "")]
@@ -3145,6 +3244,8 @@ class Scraper:
             if pick:
                 self._note(f"The film's own watch page: {pick}")
                 url = pick
+            if unread:
+                return url                       # (it didn't answer just now: looked at again next time)
         self._remember(item["id"], site, movie_page={"entry": entry["url"], "url": url})
         return url
 
@@ -3362,9 +3463,12 @@ class Scraper:
         pool = ThreadPoolExecutor(2) if len(tries) > 1 and self._catcher() else None
         pending = {}
 
+        enough = threading.Event()
+
         def start(i):
             if pool and i < len(tries) and i not in pending:
-                pending[i] = pool.submit(webtools.carried(attempt), tries[i])
+                pending[i] = pool.submit(webtools.carried(attempt, enough), tries[i])
+
         def outcomes():
             """(server, video, error) as they come in: the first in order, then - when one hasn't
             answered in 8 s, or didn't play - the next alongside; a video from either is taken."""
@@ -3401,12 +3505,13 @@ class Scraper:
             videos = {k: v for k, v in (mem.get("videos") or {}).items() if time.time() - v.get("at", 0) < VIDEO_FOR}
             videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
             self._remember(item["id"], site, videos=videos)
+            enough.set()                           # (one still trying another server stops: its hidden page is needed)
             if pool:
-                pool.shutdown(wait=False)          # (one still trying another server finishes by itself)
+                pool.shutdown(wait=False, cancel_futures=True)
             return self._with_quality(out, prefs)
 
         if pool:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=False, cancel_futures=True)
         raise ScrapeError("; ".join(errors) if errors else "no video the player can use was found on the episode's page",
                           page=page_url)
 
@@ -3618,7 +3723,23 @@ class Scraper:
             self._note("  ...but it isn't a video a player can read (only the site's own player unscrambles it)")
             return None
         sent = dict(headers, Referer=headers.get("Referer") or page_url)
-        if refused(caught["url"], sent):
+        cache = getattr(_READS, "cache", None)
+
+        def beside(fn, *args):
+            """`fn` on a thread of its own, with what's been read of this video."""
+            def run():
+                _READS.cache = cache
+                try:
+                    return fn(*args)
+                finally:
+                    _READS.cache = None
+            return checks.submit(run)
+        with ThreadPoolExecutor(3) as checks:
+            turned = beside(refused, caught["url"], sent)
+            lasts = beside(hls_length, caught["url"], sent)
+            whole = beside(master_playlist, caught["url"], headers, caught.get("videos") or ())
+        first = caught["url"]
+        if turned.result():
             # (a player asking for two copies - one a backup that turns players other than its own
             # away: ani.pm's settlar.io - the other that opens)
             # (only for one that opens: a server that turns this app's own request away may still
@@ -3627,11 +3748,12 @@ class Scraper:
             if other:
                 self._note(f"  ...but it turns the player away: another it asked for instead ({other[:120]})")
                 caught = dict(caught, url=other)
-        length = hls_length(caught["url"], dict(headers, Referer=headers.get("Referer") or page_url))
+        same = caught["url"] == first
+        length = lasts.result() if same else hls_length(caught["url"], sent)
         if length is not None and length < SHORTEST:
             self._note(f"  ...but it's {int(length)} seconds long: an ad, not the episode")
             return None
-        video = master_playlist(caught["url"], headers, caught.get("videos") or ())
+        video = whole.result() if same else master_playlist(caught["url"], headers, caught.get("videos") or ())
         if video != caught["url"]:
             self._note(f"  ...one stream of a playlist: its whole playlist instead ({video[:120]})")
             if video in (getattr(self._here, "taken", None) or ()):
@@ -3640,7 +3762,9 @@ class Scraper:
         referer = headers.get("Referer") or page_url
         found_qualities = [{k: q[k] for k in ("label", "height", "url")}
                            for q in qualities(video, {k: v for k, v in headers.items() if k != "Referer"} | {"Referer": referer})]
-        subs_job.join(20)
+        subs_job.join(SUBS_WAIT)
+        if subs_job.is_alive():
+            self._note("  ...its subtitles are taking long: playing without waiting for them")
         subs = subs_found.get("subs") or []
         self._note(f"  ...its subtitles: {', '.join(x['label'] for x in subs) or 'none'}")
         return {"url": video, "referer": referer,
