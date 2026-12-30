@@ -363,7 +363,7 @@ class Library:
                 s["guess"], s["year"], s["name_season"] = g["title"], g["year"], g["title_season"]
                 s["season"], eps = scanner.parse_episode(Path(s["rel"]).parts)
                 s["episodes"] = list(eps)
-            walked = [(v["path"], v["size"]) for v in videos] + [(s["path"], 0) for s in subs]
+            walked = [v["path"] for v in videos] + [s["path"] for s in subs]     # (not its size: a file still coming in is the same file)
             with self._lock:
                 self.folder, self.error = folder, error
                 if walked != self._walked:
@@ -566,9 +566,14 @@ class Library:
 
         # Subtitles: paired with the video they belong to, or asked about.
         subs_for = {}
-        videos_by_dir = {}
+        videos_by_dir, by_name, by_episode = {}, {}, {}
         for v in self.videos:
-            videos_by_dir.setdefault(str(Path(v["path"]).parent), []).append(v)
+            path = Path(v["path"])
+            folder = str(path.parent)
+            videos_by_dir.setdefault(folder, []).append(v)
+            by_name.setdefault((folder, path.stem.lower()), []).append(v)
+            if v["episodes"]:
+                by_episode.setdefault((folder, v["episodes"][0]), []).append(v)
         by_rel = {v["rel"]: v for v in self.videos}
         for s in self.subs:
             answer = files.get(s["rel"])
@@ -579,16 +584,24 @@ class Library:
                 if target:
                     subs_for.setdefault(target["path"], []).append(dict(s, score=200, english=False))
                     continue
-            nearby = []
-            folder = Path(s["path"]).parent
-            for d in (folder, folder.parent, folder.parent.parent):
-                nearby += videos_by_dir.get(str(d), [])
+            nearby, likely = [], {}
+            spath = Path(s["path"])
+            folder = spath.parent
+            # (its own name, with less and less of its end - "Show - 05.en.forced" - and the folder it's in)
+            bits = spath.stem.lower().split(".")
+            names = {".".join(bits[:n]) for n in range(1, len(bits) + 1)} | {p.lower() for p in folder.parts[-2:]}
+            for d in dict.fromkeys(str(x) for x in (folder, folder.parent, folder.parent.parent)):
+                here = videos_by_dir.get(d, [])
+                nearby += here
+                for v in (here if len(here) == 1 else [x for n in names for x in by_name.get((d, n), [])]
+                          + (by_episode.get((d, s["episodes"][0]), []) if s["episodes"] else [])):
+                    likely[v["path"]] = v
             best, best_score = None, 0
-            for v in nearby:
+            for v in likely.values():
                 if v.get("how") == "ignored":
                     continue
                 siblings = videos_by_dir.get(str(Path(v["path"]).parent), [])
-                found = scanner.subtitles_for(v, [s], siblings)
+                found = scanner.subtitles_for(v, [s], siblings[:2])         # (alone there, or not)
                 # Pairing by episode number alone ("Show - 05.srt" next to "Show - 05.mkv")
                 # only counts if they're the same show: a downloads folder mixes shows.
                 if found and found[0]["score"] < 80 and s["guess"] and s["guess"] != v["guess"]:

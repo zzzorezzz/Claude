@@ -67,6 +67,8 @@ NEW_HOST = "[Watch Anything] host: "
 # The longest line taken from a server (a room's list, everyone's pictures in it); a longer
 # one is passed over. What the others in the room send comes through as it is, so it's checked.
 MAX_LINE = 4 * 1024 * 1024
+RECONNECT_FOR = 60               # seconds a dropped connection is tried again
+HOST_BACK_FOR = 40               # ...and the others wait for a host whose connection dropped
 MAX_POSITION = 1e7               # seconds: further into a video than this is a made-up place
 
 
@@ -254,21 +256,25 @@ class Party:
         self._announced = False
         self._init_pending = False   # a guest's new file waits for the room's position
         self._leader_file = None
+        self._rejoin = None          # what you were doing when the connection dropped (told again on joining)
         self._last_leader_key = None
         self._hold_until = 0.0       # the host waiting for everyone before playing
 
     # ---- connecting
 
+    def _open(self, timeout):
+        """A connection to the party's server, with your name and room said."""
+        relayed = relay.parse(self.server)
+        conn = relay.Connection(*relayed, timeout=timeout) if relayed \
+            else Connection(self.server_host, self.server_port, timeout, self.context)
+        conn.send({"Hello": {"username": self.name, "room": {"name": self.room},
+                             "version": PROTOCOL_VERSION, "realversion": SYNCPLAY_VERSION,
+                             "features": FEATURES}})
+        return conn
+
     def connect(self, timeout=10):
         try:
-            relayed = relay.parse(self.server)
-            if relayed:
-                self.conn = relay.Connection(*relayed, timeout=timeout)
-            else:
-                self.conn = Connection(self.server_host, self.server_port, timeout, self.context)
-            self.conn.send({"Hello": {"username": self.name, "room": {"name": self.room},
-                                      "version": PROTOCOL_VERSION, "realversion": SYNCPLAY_VERSION,
-                                      "features": FEATURES}})
+            self.conn = self._open(timeout)
         except OSError as e:
             where = "the backup relay" if self.server.startswith("relay:") else f"the watch-party server {self.server}"
             raise PartyError(f"couldn't connect to {where} ({e})") from e
@@ -334,8 +340,7 @@ class Party:
             meta = dict(mine.get("watchlist") or {})
             meta.pop("host", None)
             self._set_file(dict(mine, watchlist=meta))            # (the room learns who's host now)
-            if role == "guest":
-                self._init_pending = True
+            self._init_pending = role == "guest"
         if self.on_role:
             try:
                 self.on_role(self)
@@ -374,14 +379,16 @@ class Party:
             self._announced = False
             self._file_key = None
             self._player_at = None
-            if self.role == "guest":
-                self._init_pending = True
+            self._init_pending = self.role == "guest"
         session.listeners.append(self._player_message)
 
     def leave(self, reason="you left"):
         with self.lock:
             if not self.active and self.ended:
                 return
+            if self.role == "host" and self.conn and self._joined.is_set():
+                # (said, not only gone: the others needn't wait for you to come back)
+                self._set_file({"name": "", "duration": 0, "size": 0, "watchlist": {"status": "ended"}})
             self.active = False
             self.ended = self.ended or reason
         self._joined.set()               # (still joining: that's over now, not after the wait)
@@ -462,23 +469,57 @@ class Party:
 
     def _read_loop(self):
         reason = "the connection to the watch party was lost"
-        try:
-            self.conn.sock.settimeout(30)
-            while self.active:
-                msg = self.conn.read()
-                if msg is None:
-                    break
-                if not isinstance(msg, dict):
-                    continue
-                for command, value in msg.items():
-                    try:
-                        self._handle(command, value)
-                    except Exception:  # noqa: BLE001 - one strange message is dropped, not the party
-                        pass
-        except (OSError, ValueError):
-            pass
+        while self.active:
+            try:
+                self.conn.sock.settimeout(30)
+                while self.active:
+                    msg = self.conn.read()
+                    if msg is None:
+                        break
+                    if not isinstance(msg, dict):
+                        continue
+                    for command, value in msg.items():
+                        try:
+                            self._handle(command, value)
+                        except Exception:  # noqa: BLE001 - one strange message is dropped, not the party
+                            pass
+            except (OSError, ValueError):
+                pass
+            if not self.active or not self._listed.is_set() or not self._back():
+                break
         if self.active:
             self.leave(reason)
+
+    def _back(self):
+        """The connection dropped (Wi-Fi for a moment, the server started again): the same room
+        joined again, for up to a minute - the player stays open. False when it couldn't be."""
+        self.osd("Lost the watch party for a moment - joining it again…", 5)
+        until = time.time() + RECONNECT_FOR
+        wait = 0.5
+        while self.active and time.time() < until:
+            try:
+                conn = self._open(8)
+            except (OSError, PartyError):
+                time.sleep(wait)
+                wait = min(5, wait * 2)
+                continue
+            with self.lock:
+                if not self.active:
+                    conn.close()
+                    return False
+                old, self.conn = self.conn, conn
+                mine = self.people.get(self.me)
+                self._client_ignoring = self._server_ignoring = 0
+                self._global_at = self._player_at = None
+                self._announced, self._file_key = False, None
+                self._init_pending = self.role == "guest"
+                self._rejoin = mine
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001 - gone already
+                pass
+            return True
+        return False
 
     def _handle(self, command, value):
         with self.lock:
@@ -487,6 +528,12 @@ class Party:
                 self.me = name if isinstance(name, str) and name else self.me
                 self.people.setdefault(self.me, None)
                 self._joined.set()
+                if self._rejoin is not None:
+                    # (back after a dropped connection: who's here now, and what you're doing)
+                    mine, self._rejoin = self._rejoin, None
+                    self.conn.send({"List": None})
+                    self._set_file(mine)
+                    self.osd("Back in the watch party", 3)
             elif command == "Error":
                 message = _dict(value).get("message")
                 self.ended = message if isinstance(message, str) and message else "the watch-party server refused"
@@ -546,10 +593,11 @@ class Party:
             event = _dict(info.get("event"))
             if event.get("left"):
                 was_leader = self.role == "guest" and name != self.me and name == self.leader_name()
+                said = ((self.people.get(name) or {}).get("watchlist") or {}).get("status") == "ended"
                 self.people.pop(name, None)
                 if was_leader:
-                    self.osd(f"{name} left - the watch party is over", 5)
-                    threading.Thread(target=self._end_after_leader_left, args=(name,), daemon=True).start()
+                    self.osd(f"{name} left - the watch party is over" if said else f"Lost {name} - waiting for them to come back…", 5)
+                    threading.Thread(target=self._end_after_leader_left, args=(name, said), daemon=True).start()
                 elif name != self.me:
                     self.osd(f"{name} left the watch party")
                 continue
@@ -573,8 +621,21 @@ class Party:
                             self.osd(f"{name} is here and ready", 4)
                     self._follow_leader()
 
-    def _end_after_leader_left(self, name):
-        time.sleep(3)
+    def _end_after_leader_left(self, name, said=True):
+        """The host left: the party's over - unless they only lost the connection and are back
+        within half a minute (perhaps under a name with a mark added: the old one's still there)."""
+        until = time.time() + (3 if said else HOST_BACK_FOR)
+        while time.time() < until and self.active:
+            time.sleep(0.5)
+            with self.lock:
+                back = None if said else next((n for n, f in self.people.items() if n != self.me
+                                               and ((f or {}).get("watchlist") or {}).get("host")), None)
+                if back:
+                    self.leader = back
+                    self._follow_leader()
+                    return
+        if not self.active or self.role == "host":
+            return
         if self.session and not self.session.ended:
             self.session.stop()
         self.leave(f"{name} left")

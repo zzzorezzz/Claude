@@ -298,6 +298,7 @@ async function reload() {
   document.body.classList.toggle('simple', simpleMode());
   S.library = data.library || {};
   S.version = data.version;
+  S.places = data.places;
   render();
   refreshOpenTitle();
   if (S.redrawQuestions) S.redrawQuestions();
@@ -312,8 +313,14 @@ async function checkForChanges() {
   if (document.hidden || S.checking) return;
   S.checking = true;
   try {
-    const { version, ask } = await api('GET', '/api/version');
+    const { version, ask, places, moved } = await api('GET', `/api/version?places=${S.places ?? ''}`);
     if (version !== S.version) await reload();
+    else if (moved?.length) {
+      // (only where you are in something moved on: that title, not the whole list again)
+      moved.forEach(upsert);
+      render(); refreshOpenTitle();
+    }
+    S.places = places;
     if (ask && ask !== S.titleAsk) {
       // ("The wrong title" pressed in the player: the site's results, to choose the right one)
       S.titleAsk = ask;

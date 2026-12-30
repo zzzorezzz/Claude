@@ -33,7 +33,7 @@ import urllib.parse
 import warnings
 from pathlib import Path
 
-from . import packs, scanner
+from . import config, packs, scanner
 from .config import read_json, write_json
 
 # libtorrent 2.1 renamed a few things; the old names still work everywhere.
@@ -50,6 +50,7 @@ except ImportError:  # pragma: no cover - the app still works without torrents
 DIR_NAME = "Watchlist torrents"
 DELETE_AFTER = 5 * 60         # an episode watched to the end is deleted this long after
 OLD_AFTER = 12 * 3600         # any torrent file not played this long after it arrived is deleted (unless kept)
+IDLE_STOP = 600             # seconds a torrent nothing is chosen of stays connected
 CLEAN_EVERY = 30 * 60         # how often the torrents folder is looked through for those
 READ_AHEAD = 32 * 1024 * 1024  # bytes asked for urgently ahead of what's being played
 WAIT_FOR_DATA = 90            # seconds a stream waits for a piece before giving up
@@ -93,8 +94,26 @@ def kind_of(path):
 def _keep_file(path, dest, tries=40):
     """A finished file moved out to be kept (as your download). Windows lets go of a file libtorrent
     just closed a moment later: tried again for a few seconds, never deleted instead."""
-    if not os.path.exists(path) or os.path.exists(dest):
-        return os.path.exists(dest)
+    dest = Path(dest)
+    if not os.path.exists(path):
+        return dest.exists()
+    if dest.exists():
+        if dest.stat().st_size == os.path.getsize(path):
+            return True                   # (it's there already, whole)
+        n = 2                             # (another file of that name - part of one, or a different one: beside it)
+        while dest.with_name(f"{dest.stem} ({n}){dest.suffix}").exists():
+            n += 1
+        dest = dest.with_name(f"{dest.stem} ({n}){dest.suffix}")
+    size = os.path.getsize(path)
+
+    def undo():
+        """What was written of it before it failed (the disk full) goes - the file itself is still there."""
+        try:
+            if os.path.exists(path) and dest.exists() and dest.stat().st_size != size:
+                dest.unlink()
+        except OSError:
+            pass
+        return False
     for _ in range(tries):
         try:
             Path(dest).parent.mkdir(parents=True, exist_ok=True)
@@ -103,12 +122,12 @@ def _keep_file(path, dest, tries=40):
         except PermissionError:
             time.sleep(0.25)
         except OSError:
-            return False
+            return undo()
     try:
         shutil.copy2(path, dest)          # (still held: a copy - the torrent's own goes with it)
         return True
     except OSError:
-        return False
+        return undo()
 
 
 class _Handles(dict):
@@ -246,6 +265,11 @@ class Torrents:
         # When each file in the torrents folder was first seen there (its path -> time):
         # the time it arrived, not the file's own dates.
         self.seen = state.get("seen", {}) if isinstance(state, dict) else {}
+        # Finished files that couldn't be moved to your downloads (the disk full): never cleaned up.
+        self.stay = [str(p) for p in state.get("stay") or []] if isinstance(state, dict) else []
+        # (the list of torrents is there but another program held it: nothing's written over it, and
+        # nothing's deleted as "left over", until the app starts again)
+        self.unread = str(self.state_path) in config.UNREADABLE
         self.port_in = int(state.get("port") or 0) if isinstance(state, dict) else 0     # (the port others reach it on)
         self._last_clean = time.time() - CLEAN_EVERY + 120      # the first look, two minutes after starting
         self._last_have = 0.0
@@ -258,6 +282,7 @@ class Torrents:
         self.port = 0                       # the app's local server, for stream links
         self.reading = {}                   # (hash, index) -> when a stream last read it
         self.buffers = {}                   # (hash, index) -> the pieces wanted before playing
+        self._idle = {}                     # a torrent nothing's chosen of -> since when
         self._pieces = {}                   # (hash, piece) -> bytes, from read_piece
         self._piece_cond = threading.Condition()
         self._dirty = False
@@ -308,7 +333,7 @@ class Torrents:
             p.flags |= lt.torrent_flags.upload_mode       # only the list of files, for now
         p.save_path = rec["save_path"]
         p.flags &= ~lt.torrent_flags.auto_managed
-        if rec.get("paused") or rec.get("done"):
+        if rec.get("paused") or rec.get("done") or rec.get("held"):
             p.flags |= lt.torrent_flags.paused
         else:
             p.flags &= ~lt.torrent_flags.paused
@@ -407,7 +432,7 @@ class Torrents:
     def _save(self):
         with self.lock:
             write_json(self.state_path, {"torrents": self.records, "keep": self.keep, "seen": self.seen,
-                                         "port": self.port_in}, durable=True)
+                                         "port": self.port_in, "stay": self.stay}, durable=True)
             self._dirty = False
 
     # ---- the background loop: alerts, newly found file lists, cleaning up
@@ -602,7 +627,9 @@ class Torrents:
                 folder = self.app.settings.get()["downloads_folder"]
                 target = Path(folder) if folder and os.path.isdir(folder) else self.dir / "kept"
                 for f in done:
-                    _keep_file(self.path_of(rec, f), target / f["path"])
+                    if not _keep_file(self.path_of(rec, f), target / f["path"]):
+                        self.stay.append(self.path_of(rec, f))       # (couldn't be moved: it stays where it is)
+                        mine.remove(f)
                 self._forget_resume(h)
                 self._add_handle(h, rec)
             self._save()
@@ -624,9 +651,15 @@ class Torrents:
             folder = self.app.settings.get()["downloads_folder"]
             target = Path(folder) if folder and os.path.isdir(folder) else self.dir / "kept"
         self.remove(h, delete_files=False)
-        kept = [rel for path, rel in done if _keep_file(path, target / rel)]
+        kept, stay = [], []
+        for path, rel in done:
+            (kept if _keep_file(path, target / rel) else stay).append(path)
+        if stay:
+            with self.lock:
+                self.stay += stay            # (couldn't be moved - the disk full: they stay where they are)
+                self._save()
         self._later(self._tidy_all, rec)
-        return {"ok": True, "kept": len(kept)}
+        return {"ok": True, "kept": len(kept), "stayed": len(stay)}
 
     def _later(self, step, rec):
         """A tidy-up two seconds on (libtorrent lets go of the files first); called off if the app closes meanwhile."""
@@ -638,7 +671,10 @@ class Torrents:
     def _tidy_all(self, rec):
         """After a torrent kept its finished files: what's left of it (unfinished ones) goes."""
         root = Path(rec["save_path"])
+        stay = {os.path.normcase(p) for p in self.stay}
         for f in rec.get("files") or []:
+            if os.path.normcase(self.path_of(rec, f)) in stay:
+                continue
             try:
                 (root / f["path"]).unlink(missing_ok=True)
             except OSError:
@@ -1193,7 +1229,7 @@ class Torrents:
             while (h, piece) not in self._pieces:
                 if not self._piece_cond.wait(timeout=15):
                     raise TorrentError("couldn't read the downloaded data")
-            return self._pieces[(h, piece)]
+            return self._pieces.pop((h, piece))
 
     def size(self, h, index):
         return self._file(self._rec(h), index)["size"]
@@ -1256,6 +1292,8 @@ class Torrents:
                     continue
                 rec["held"] = True
                 handle.pause()
+            with self._piece_cond:
+                self._pieces.clear()
             self.reading.clear()
             if hashes:
                 self._save_soon()
@@ -1273,7 +1311,14 @@ class Torrents:
                 continue                     # still streaming from it
             progress = self._progress(h)
             wanted = [f for f in rec["files"] if int(rec["priorities"].get(str(f["index"]), 0)) > 0]
-            if wanted and all(self.complete(rec, f, progress) for f in wanted):
+            if not wanted:
+                # (nothing chosen of it yet: kept ready for a while - playing it starts faster - then it rests)
+                if now - self._idle.setdefault(h, now) < IDLE_STOP:
+                    continue
+            else:
+                self._idle.pop(h, None)
+            if all(self.complete(rec, f, progress) for f in wanted):
+                self._idle.pop(h, None)
                 rec["done"] = True
                 handle.pause()
                 self._save_soon()
@@ -1338,7 +1383,9 @@ class Torrents:
         torrent (left over) go the same way. Returns how many were deleted."""
         now = now or time.time()
         deleted = 0
-        playing = self._playing_paths()
+        if self.unread:
+            return 0
+        playing = self._playing_paths() | set(self.stay)
         with self.lock:
             known = {}                                          # path -> (hash, index)
             for h, rec in self.records.items():
@@ -1355,6 +1402,12 @@ class Torrents:
             self._save_soon()
             todo = []
             for p in on_disk:
+                h, index = known.get(os.path.normcase(p)) or (None, None)
+                rec = self.records.get(h) or {}
+                if h and int((rec.get("priorities") or {}).get(str(index), 0)) > 0 and not (rec.get("have") or {}).get(str(index)) \
+                        and not rec.get("paused") and not rec.get("held") and not rec.get("done"):
+                    self.seen[p] = now                          # (still coming: its time starts when it's all here)
+                    continue
                 if now - self.seen[p] < OLD_AFTER or p in playing:
                     continue
                 found = known.get(os.path.normcase(p))
@@ -1413,11 +1466,11 @@ class Torrents:
         .torrent files, peeks at torrents never added - is deleted now, not some hours later.
         Only the app's own torrents folders are looked in. Returns how many things went."""
         gone = 0
-        if self.state_path.with_suffix(self.state_path.suffix + ".broken").exists():
+        if self.unread or self.state_path.with_suffix(self.state_path.suffix + ".broken").exists():
             # (the list of torrents couldn't be read: every download would look left over - kept
             # until it's sorted out, rather than deleted)
             return 0
-        playing = self._playing_paths()
+        playing = self._playing_paths() | set(self.stay)
         with self.lock:
             known = {os.path.normcase(self.path_of(rec, f)) for rec in self.records.values() for f in rec.get("files") or []}
             hashes = set(self.records)

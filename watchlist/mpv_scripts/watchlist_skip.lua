@@ -5,15 +5,26 @@
 local enabled = mp.get_opt("watchlist-skip") ~= "no"
 local skipped = {}
 
+-- (words a chapter that's only an opening or an ending is named with: "Opening Theme", "End
+-- Credits 2" - "An Unhappy Ending" is a scene's name)
+local PLAIN = {}
+for w in ("opening ending theme song credits end start the main title titles sequence closing part op ed intro outro full"):gmatch("%a+") do PLAIN[w] = true end
+local LONGEST = 200      -- seconds: longer than any opening or ending
+local function plain(t)
+    for w in t:gmatch("%a+") do if not PLAIN[w] then return false end end
+    return true
+end
 local function kind_of(title)
     local t = (title or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
     if t == "" then return nil end
-    for _, p in ipairs({"^op$", "^op[%s%d%-_:]", "^nc ?op", "opening", "^intro$", "^intro[%s%-_:]"}) do
+    for _, p in ipairs({"^op$", "^op[%s%d%-_:]", "^nc ?op", "^intro$", "^intro[%s%-_:]"}) do
         if t:find(p) then return "opening" end
     end
-    for _, p in ipairs({"^ed$", "^ed[%s%d%-_:]", "^nc ?ed", "ending", "^outro", "credits"}) do
+    if t:find("opening") and plain(t) then return "opening" end
+    for _, p in ipairs({"^ed$", "^ed[%s%d%-_:]", "^nc ?ed", "^outro"}) do
         if t:find(p) then return "ending" end
     end
+    if (t:find("ending") or t:find("credits")) and plain(t) then return "ending" end
     return nil
 end
 
@@ -33,6 +44,8 @@ mp.observe_property("chapter", "number", function(_, chapter)
         last = last + 1
     end
     local after = chapters[last + 1]
+    local long = (after and after.time or mp.get_property_number("duration", 0)) - current.time
+    if long > LONGEST then return end         -- (a scene that's named so, not an opening)
     if after then
         mp.set_property_number("time-pos", after.time)
     else

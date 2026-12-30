@@ -386,6 +386,13 @@ class Copies:
         if job.get("made") or maker:
             Path(self.folder / f"{job['id']}.mp4").unlink(missing_ok=True)
 
+    def close(self):
+        """The app is closing: what's being made stops."""
+        with self.lock:
+            jobs, self.jobs = list(self.jobs.values()), {}
+        for j in jobs:
+            self._drop(j)
+
     def tidy(self):
         with self.lock:
             old = [j for j in self.jobs.values() if time.time() - j["at"] > self.KEEP]
@@ -400,18 +407,26 @@ class Jobs:
         self.folder = Path(folder)
         self.lock = threading.Lock()
         self.by_device = {}             # device -> Job
+        self.turns = {}                 # device -> a lock: one start at a time for each
+        self.closed = False
         self.started = False
 
     def start(self, device, source, info, how, at=0.0, headers=None, subs=None):
         with self.lock:
-            old = self.by_device.pop(device, None)
-        if old:
-            old.stop()
-        job = transcode.Job(source, info, how, self.folder / uuid.uuid4().hex[:12], start=at, headers=headers, subs=subs)
-        job.device = device
-        job.run()
-        with self.lock:
-            self.by_device[device] = job
+            turn = self.turns.setdefault(device, threading.Lock())
+        with turn:                       # (two quick starts from one phone: the first is stopped, not lost sight of)
+            with self.lock:
+                old = self.by_device.pop(device, None)
+            if old:
+                old.stop()
+            job = transcode.Job(source, info, how, self.folder / uuid.uuid4().hex[:12], start=at, headers=headers, subs=subs)
+            job.device = device
+            job.run()
+            with self.lock:
+                if not self.closed:
+                    self.by_device[device] = job
+            if self.closed:
+                job.stop()
         if not self.started:
             self.started = True
             threading.Thread(target=self._tidy_loop, daemon=True).start()
@@ -420,6 +435,14 @@ class Jobs:
     def current(self, device):
         with self.lock:
             return self.by_device.get(device)
+
+    def close(self):
+        """The app is closing: every conversion stops."""
+        with self.lock:
+            self.closed = True
+            jobs, self.by_device = list(self.by_device.values()), {}
+        for job in jobs:
+            job.stop()
 
     def stop(self, device):
         with self.lock:
@@ -467,7 +490,8 @@ class Jobs:
             total -= size
         if total > PHONE_CACHE_CAP:
             with self.lock:
-                oldest = sorted(self.by_device.items(), key=lambda x: x[1].used)
+                # (never the one being watched: a long film's pieces can be more than that by themselves)
+                oldest = sorted(((d, j) for d, j in self.by_device.items() if time.time() - j.used > 60), key=lambda x: x[1].used)
             for device, _ in oldest[:1]:
                 self.stop(device)
 

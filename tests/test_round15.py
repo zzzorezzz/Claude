@@ -254,6 +254,7 @@ class CommandLineQuitTest(unittest.TestCase):
         server.serve_forever.side_effect = KeyboardInterrupt
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(cli, "App", return_value=app), mock.patch.object(cli, "make_server", return_value=server), \
+                mock.patch.object(cli, "serve_app"), \
                 mock.patch.object(cli, "_already_running", return_value=False), \
                 mock.patch.object(cli, "start_background_refresh"), mock.patch.object(cli, "_register_on_mac"):
             self.assertEqual(cli.main(["--no-open", "--data", tmp, "--port", "1"]), 0)

@@ -12,12 +12,12 @@ from pathlib import Path
 
 from . import launcher
 from .config import Settings, default_data_dir
-from .server import App, make_server, start_background_refresh
+from .server import App, make_server, serve_app, start_background_refresh
 
 
 def _already_running(port):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=1) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=8) as r:
             return json.load(r).get("app") == "watchlist"
     except (OSError, ValueError):
         return False
@@ -248,7 +248,11 @@ def main(argv=None):
 
     url = f"http://127.0.0.1:{args.port}/"
     data_dir = Path(args.data) if args.data else default_data_dir()
-    if _already_running(args.port):
+    try:
+        server = make_server(None, args.port)        # (the port first: a second copy finds it taken)
+    except OSError as e:
+        server, taken = None, e
+    if server is None and _already_running(args.port):
         print(f"Watch Anything is already running - opening {url}")
         if not args.no_open:
             browser = launcher.find_browser(Settings(data_dir / "settings.json").get()["browser_path"])
@@ -256,14 +260,13 @@ def main(argv=None):
             launcher.open_app_window(url, browser, storage=data_dir / "browser-data")
         return 0
 
-    threading.Thread(target=_register_on_mac, args=(data_dir,), daemon=True).start()
-    app = App(data_dir)
-    try:
-        server = make_server(app, args.port)
-    except OSError as e:
-        _tell(f"Watch Anything couldn't start: port {args.port} is in use by another program ({e}).\n\n"
+    if server is None:
+        _tell(f"Watch Anything couldn't start: port {args.port} is in use by another program ({taken}).\n\n"
               'Start it with a different port, e.g.: "Watch Anything.exe" --port 8800')
         return 1
+    threading.Thread(target=_register_on_mac, args=(data_dir,), daemon=True).start()
+    app = App(data_dir)
+    serve_app(server, app)
     start_background_refresh(app)
 
     def quit_everything():

@@ -39,7 +39,7 @@ DEFAULT_PORT = 8765
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
 # What a phone may load before it's paired: the app's own pages and pictures (no data in them).
-SHELL = re.compile(r"/(?:|index\.html|app\.js|phone\.js|player\.js|style\.css|manifest\.webmanifest|sw\.js|"
+SHELL = re.compile(r"/(?:|index\.html|app\.js|motion\.js|phone\.js|player\.js|style\.css|manifest\.webmanifest|sw\.js|"
                    r"favicon\.png|logo\.png|icon\.svg|(?:icons|vendor)/[\w.-]+)")
 OPEN_API = {"/api/ping", "/api/pair/request", "/api/pair/status"}
 
@@ -210,6 +210,27 @@ def _usable(ip):
         return False
     return a.version == 4 and (a.is_private or a in _TAILSCALE) and not (
         a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified)
+
+
+def _plain_addresses():
+    """This computer's IPv4 addresses, without their adapters' names (quick: no program started)."""
+    try:
+        return frozenset(i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except OSError:
+        return frozenset()
+
+
+_seen = {"plain": None, "at": 0.0, "found": [], "ts": None}
+LOOK_AGAIN = 600             # seconds: looked at properly at least this often, whatever the quick look says
+
+
+def network():
+    """(interface_addresses(), tailscale()) - looked up again only when an address came or went
+    (each look starts PowerShell and Tailscale's own program: a second of work, every 30 s else)."""
+    plain = _plain_addresses()
+    if not plain or plain != _seen["plain"] or time.monotonic() - _seen["at"] > LOOK_AGAIN or not _seen["found"]:
+        _seen.update(found=interface_addresses(), ts=tailscale(), plain=plain, at=time.monotonic())
+    return list(_seen["found"]), dict(_seen["ts"])
 
 
 def interface_addresses():
@@ -383,13 +404,12 @@ class Access:
         """Listen on the addresses this computer has now (they change: Wi-Fi, Tailscale coming up)."""
         on, port, awake = self.settings()
         self.awake.on = awake
+        found, ts = network() if on else ([], {})      # (not while the lock is held: it can take a second)
         with self.lock:
             if not on:
                 self._close_all()
                 self.error = ""
                 return
-            found = interface_addresses()
-            ts = tailscale()
             known = {ip for ip, _ in found}
             for ip in ts["ips"]:
                 if ip not in known:

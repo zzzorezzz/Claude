@@ -90,6 +90,7 @@ def _blank_item() -> dict:
         # "Currently watching" on Home: True (playing anything puts it there, or you added it),
         # False (you took it off), None (never played).
         "watching": None,
+        "favorite": None,    # one of your favourites since then
         "in_watched": None,  # in your Watched list since then
         "watched_at": None,  # a film: when it was last played to the end
         # Your own review, only in this app: {"stars": 1-5, "text", "at"}.
@@ -171,6 +172,8 @@ class Store:
         self._local = {k: v for k, v in local.items() if isinstance(v, dict)} if isinstance(local, dict) else {}
         self._items, self._collections, self._deleted = {}, {}, {}
         self.version = 0
+        self.places = 0                  # moves on when only a place in an episode was saved (moved_since)
+        self._moved = {}                 # title -> `places` when its place last moved
         self.path = Path(shared_path)
         # This computer's own copy (kept up to date while the list is in a sync folder: it's
         # what's used when that folder isn't there).
@@ -194,10 +197,18 @@ class Store:
                             if p != self.path)
         return files
 
+    @staticmethod
+    def _mark(row):
+        """What tells two versions of a title apart: when it changed, which fields, its places."""
+        places = row.get("positions")
+        places = sorted((k, p.get("at") if isinstance(p, dict) else None, bool(isinstance(p, dict) and p.get("done")))
+                        for k, p in places.items()) if isinstance(places, dict) else None
+        return row.get("modified"), repr(row.get("fm")), repr(places)
+
     def _rows(self):
-        """Each title's and collection's last change ({id: (modified, fields changed)}): whether
-        reading another copy brought anything in."""
-        return {k: (v.get("modified"), repr(v.get("fm"))) for store in (self._items, self._collections)
+        """Each title's and collection's last change ({id: _mark}): whether reading another copy
+        brought anything in."""
+        return {k: self._mark(v) for store in (self._items, self._collections)
                 for k, v in store.items()} | {f"deleted:{k}": v for k, v in self._deleted.items()}
 
     def _take_mirror(self):
@@ -267,7 +278,7 @@ class Store:
                 mine = store.get(row["id"])
                 if mine is None:
                     store[row["id"]] = row
-                elif mine is not row and (row["modified"] != mine["modified"] or row.get("fm") != mine.get("fm")):
+                elif mine is not row and self._mark(row) != self._mark(mine):
                     store[row["id"]] = self._combine(mine, row)
         deleted = data.get("deleted")
         for obj_id, when in (deleted if isinstance(deleted, dict) else {}).items():
@@ -336,11 +347,20 @@ class Store:
         for kind in ("items", "collections"):
             for row in data.get(kind) if isinstance(data.get(kind), list) else []:
                 if isinstance(row, dict) and isinstance(row.get("id"), str):
-                    theirs[row["id"]] = (row.get("modified"), repr(row.get("fm")))
+                    theirs[row["id"]] = self._mark(row)
         now = self._rows()
         return any(k in now and not k.startswith("deleted:") and theirs.get(k) != now[k] for k in before)
 
-    def _save(self):
+    def _open(self):
+        """Ready to be changed: the other computer's latest read first. Raises Busy - before anything
+        is changed - when the list's file can't be opened."""
+        self._check(force=True)
+        if self.blocked:
+            raise Busy("your list's file can't be opened right now (a cloud app or another program is "
+                       "using it) - nothing was changed; try again in a moment")
+
+    def _save(self, quiet=False):
+        """`quiet`: nothing the window needs to draw again for (`version` stays)."""
         self._check(force=True)  # never overwrite what the other computer just wrote
         if self.blocked:
             raise Busy("your list's file can't be opened right now (a cloud app or another program is "
@@ -362,7 +382,8 @@ class Store:
             except OSError:
                 pass
         self._seen = self._signature()
-        self.version += 1
+        if not quiet:
+            self.version += 1
 
     def _save_local(self):
         write_json(self.local_path, self._local, compact=True)
@@ -462,7 +483,7 @@ class Store:
 
     def add(self, item: dict):
         with self._lock:
-            self._check(force=True)   # (the other computer's latest first: its changes aren't written over)
+            self._open()   # (the other computer's latest first: its changes aren't written over)
             item = copy.deepcopy(item)
             local = {k: item.pop(k) for k in LOCAL_DEFAULTS if k in item}
             item["collections"] = [c for c in item.get("collections", []) if c in self._collections]
@@ -477,7 +498,7 @@ class Store:
     def update(self, item_id, patch: dict):
         """Apply an already-validated patch."""
         with self._lock:
-            self._check(force=True)
+            self._open()
             item = self._find(item_id)
             if "last_played" in patch and "watching" not in patch:
                 patch = dict(patch, watching=True)       # (played: it's one you're watching)
@@ -498,10 +519,36 @@ class Store:
                     for k, v in shared["positions"].items():
                         places[k] = {"done": True, "at": now} if v is None else v
                     shared["positions"] = places
+                quiet = set(shared) == {"positions"}
                 item.update(shared)
                 self._touch(item, shared)
-                self._save()
+                self._save(quiet)
+                if quiet:
+                    self.places += 1
+                    self._moved[item_id] = self.places
             return self._view(item)
+
+    def moved_since(self, n):
+        """The titles whose place in an episode was saved after `places` was `n`."""
+        with self._lock:
+            return [self._view(self._items[i]) for i, at in self._moved.items() if at > n and i in self._items]
+
+    def update_many(self, patches: dict):
+        """Several titles' info ({id: patch}) saved in one go; ones that aren't there any more are passed over."""
+        with self._lock:
+            self._open()
+            changed = False
+            for item_id, patch in patches.items():
+                item = self._items.get(item_id)
+                patch = {k: v for k, v in patch.items() if k not in LOCAL_DEFAULTS and k != "positions"}
+                if item is None or not patch:
+                    continue
+                new = {k: copy.deepcopy(v) for k, v in patch.items() if item.get(k) != v}
+                changed = changed or any(k != "updated" for k in new)
+                item.update(new)
+                self._touch(item, new)
+            # (only looked at again, nothing new: no need for the window to draw everything again)
+            self._save(quiet=not changed)
 
     def deleted_ids(self):
         """The titles (and collections) deleted - here or on the other computer."""
@@ -511,7 +558,7 @@ class Store:
 
     def delete(self, item_id):
         with self._lock:
-            self._check(force=True)
+            self._open()
             self._deleted[item_id] = self._after(self._find(item_id))
             del self._items[item_id]
             if self._local.pop(item_id, None) is not None:
@@ -532,7 +579,7 @@ class Store:
         if not name:
             raise ValueError("give it a name")
         with self._lock:
-            self._check(force=True)
+            self._open()
             if any(c["name"].lower() == name.lower() and c.get("type") == kind
                    for c in self._collections.values()):
                 raise ValueError(f'you already have one called "{name}"')
@@ -545,7 +592,7 @@ class Store:
     def update_collection(self, col_id, patch: dict):
         """Change a collection's other fields (how it's shared, or followed)."""
         with self._lock:
-            self._check(force=True)
+            self._open()
             col = self._collections.get(col_id)
             if col is None:
                 raise KeyError(col_id)
@@ -560,7 +607,7 @@ class Store:
         if not name:
             raise ValueError("give it a name")
         with self._lock:
-            self._check(force=True)
+            self._open()
             col = self._collections.get(col_id)
             if col is None:
                 raise KeyError(col_id)
@@ -571,7 +618,7 @@ class Store:
 
     def delete_collection(self, col_id):
         with self._lock:
-            self._check(force=True)
+            self._open()
             if col_id not in self._collections:
                 raise KeyError(col_id)
             self._deleted[col_id] = self._after(self._collections.pop(col_id))
@@ -585,7 +632,7 @@ class Store:
     def move_to_folder(self, item_id, folder_id):
         """Put a title in one of its section's folders ("" = no folder)."""
         with self._lock:
-            self._check(force=True)
+            self._open()
             item = self._find(item_id)
             folders = {c["id"] for c in self._collections.values() if c.get("type") == item["type"]}
             if folder_id and folder_id not in folders:
@@ -599,7 +646,7 @@ class Store:
 
     def set_item_collections(self, item_id, col_ids):
         with self._lock:
-            self._check(force=True)
+            self._open()
             item = self._find(item_id)
             item["collections"] = [c for c in dict.fromkeys(col_ids) if c in self._collections]
             self._still_shown(item)

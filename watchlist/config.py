@@ -166,19 +166,31 @@ def default_data_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "data"
 
 
+UNREADABLE = set()           # files that are there but couldn't be opened (another program held them)
+
+
 def read_json(path: Path, default):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return copy.deepcopy(default)
-    except (OSError, ValueError):
-        # Keep the unreadable file rather than silently overwriting it.
+    path = Path(path)
+    for attempt in range(20):
         try:
-            os.replace(path, path.with_suffix(path.suffix + ".broken"))
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return copy.deepcopy(default)
         except OSError:
-            pass
-        return copy.deepcopy(default)
+            # (an antivirus or a backup has it for a moment: not damaged - waited for)
+            if attempt == 19:
+                UNREADABLE.add(str(path))
+                return copy.deepcopy(default)
+            time.sleep(0.3)
+        except ValueError:
+            break
+    # Damaged: the unreadable file is kept rather than silently written over.
+    try:
+        os.replace(path, path.with_suffix(path.suffix + ".broken"))
+    except OSError:
+        pass
+    return copy.deepcopy(default)
 
 
 def write_json(path: Path, data, compact=False, durable=False) -> None:
@@ -187,6 +199,11 @@ def write_json(path: Path, data, compact=False, durable=False) -> None:
     disk itself before it replaces the old one (a power cut can't leave an empty file) - for
     what losing would lose your things (your list, the list of torrents), as it's slower."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if str(path) in UNREADABLE:
+        # (it couldn't be read when the app started: what's in it is kept beside it, never written over)
+        if path.exists():
+            os.replace(path, path.with_name(f"{path.name}.kept-{int(time.time())}"))
+        UNREADABLE.discard(str(path))
     # (a name of its own for each write: two threads saving the same file at once don't collide)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:

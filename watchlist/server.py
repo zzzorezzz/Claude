@@ -5,6 +5,7 @@ stop DNS-rebinding tricks) and changes need an X-Watchlist header, which
 other websites can't add to requests they send to your PC.
 """
 
+import gzip
 import hashlib
 import http.client
 import http.cookies
@@ -12,6 +13,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -70,6 +72,8 @@ REMOTE_KEEPS_OFF = ("phone_access", "phone_port", "player", "vlc_path", "custom_
 # Your keys, shown to a phone only as set or not (never the key itself); one left as shown stays as it is.
 SECRET_SETTINGS = ("tmdb_api_key", "mal_client_id", "gemini_api_key", "groq_api_key", "openrouter_api_key")
 MASK = "•" * 8
+_PACKS = re.compile(r"text/|application/(?:json|javascript|manifest)|image/svg")     # what's worth compressing
+_packed = {}                 # the app's own files compressed: path -> (its ETag, the bytes)
 
 
 class ApiError(Exception):
@@ -98,6 +102,14 @@ def _entry(result, item_type):
 
 
 KIND_WORDS = {"anime": "anime", "tv": "TV shows", "movie": "movies"}
+
+
+def num(*values):
+    """The first of `values` that's a number (as an int): season 0 - the specials - is one."""
+    for v in values:
+        if v is not None and v != "":
+            return int(v)
+    return 1
 
 
 class App:
@@ -154,6 +166,7 @@ class App:
         webtools.LEARNED.update(read_json(self._learned_path, {}))
         # Sub or dub, switched in the player (the episodes after it follow); subtitle searches.
         self._online_track, self._subjobs = {}, {}
+        self._links_lock = threading.Lock()
         # The site a title's episodes play from now (Find it on another site, a server of another
         # site, another source on the next site): the next episodes are found there too.
         self._online_site_now = {}
@@ -435,7 +448,9 @@ class App:
         except launcher.LaunchError as e:
             raise ApiError(str(e)) from e
 
-    def refresh_metadata(self, item):
+    def refresh_metadata(self, item, into=None):
+        """A title's info fetched again and saved - or, with `into`, only put there ({id: patch},
+        for store.update_many)."""
         s = self.settings.get()
         fresh = metadata.details(s, item["type"], item["source"], item["source_id"])
         patch = {k: v for k, v in fresh.items()
@@ -443,7 +458,19 @@ class App:
         # (a show's next and last episodes go when there are none: a season that's over)
         patch.update({k: fresh[k] for k in ("next_air", "last_air") if k in fresh})
         patch["updated"] = time.time()
+        if into is not None:
+            into[item["id"]] = patch
+            return None
         return self.store.update(item["id"], patch)
+
+    def _saved_together(self, patches, least=1):
+        """`patches` ({id: patch}) saved in one go once there are `least` of them."""
+        if len(patches) >= max(1, least):
+            try:
+                self.store.update_many(patches)
+            except OSError:
+                return                       # (the list's file is busy: with the next ones)
+            patches.clear()
 
     # ---- shows still airing: their next and last episodes (Latest episodes, unaired greyed out)
 
@@ -503,14 +530,16 @@ class App:
             if now - last > self.AIRING_EVERY or (nxt and last < nxt <= now):
                 due.append(item)
         anime = [i for i in due if i["source"] == "mal"]
+        patches = {}
         for item in due:
             if item["source"] != "tmdb":
                 continue
             try:
-                self.refresh_metadata(item)
+                self.refresh_metadata(item, patches)
             except (metadata.MetadataError, KeyError, OSError):
                 continue
             checked[item["id"]] = now
+            self._saved_together(patches, 25)
             time.sleep(0.4)
         if anime:
             got = metadata.anilist_airing([i["source_id"] for i in anime])
@@ -519,10 +548,8 @@ class App:
                 if info is None:
                     continue
                 checked[item["id"]] = now
-                try:
-                    self.store.update(item["id"], self._anilist_patch(item, info))
-                except KeyError:
-                    pass
+                patches[item["id"]] = self._anilist_patch(item, info)
+        self._saved_together(patches)
 
     @staticmethod
     def _anilist_patch(item, info):
@@ -898,7 +925,7 @@ class App:
                 patch["progress"] = progress
             # What's yours of the one that goes is kept: your review, when you last played it, the
             # Watched list, and this computer's folder for it (where the one kept has none).
-            for key in ("review", "in_watched", "watching"):
+            for key in ("review", "in_watched", "watching", "favorite"):
                 if item.get(key) and not existing.get(key):
                     patch[key] = item[key]
             if (item.get("last_played") or 0) > (existing.get("last_played") or 0):
@@ -1026,7 +1053,7 @@ class App:
         if item is not None:
             if path and not self.playable(item, path):
                 raise ApiError("that file isn't in this title's folder or your downloads")
-            info = self.local_info(item, season or 1, episode or 1, path)
+            info = self.local_info(item, num(season, 1), num(episode, 1), path)
             target = info["target"]
             if not target:
                 what = f"{item['title']} S{season} E{episode}" if item["format"] == "series" else item["title"]
@@ -1364,7 +1391,7 @@ class App:
         except torrents_mod.TorrentError:
             pass
         entries, _ = self._entries(item, url, subs[0] if subs else None,
-                                   (meta.get("season") or 1) if series else None, (meta.get("episode") or 1) if series else None, False)
+                                   num(meta.get("season"), 1) if series else None, num(meta.get("episode"), 1) if series else None, False)
         entry = entries[0]
         entry.update(item_id=item["id"], torrent={"hash": h, "index": index, "complete": False})
         return entry
@@ -1383,12 +1410,12 @@ class App:
             item = self._party_item(meta.get("src"), meta.get("id"), meta.get("title"), meta.get("type"))
             if not item:
                 return None
-            have = self.local_info(item, meta.get("season") or 1, meta.get("episode") or 1)["target"]
+            have = self.local_info(item, num(meta.get("season"), 1), num(meta.get("episode"), 1))["target"]
             if meta.get("magnet") and not (have and not have.get("stream")):
                 report("preparing", 0, None, label)       # the host's torrent: its exact file, straight away
                 entry = self._party_torrent_entry(item, meta)
             if not entry:
-                entry = self._party_entry(item, meta.get("season") or 1, meta.get("episode") or 1, meta.get("magnet") or "")
+                entry = self._party_entry(item, num(meta.get("season"), 1), num(meta.get("episode"), 1), meta.get("magnet") or "")
             if not entry and syncplay.online_source(meta):
                 entry = self._party_online_entry(item, meta, report)
             if not entry and meta.get("url"):
@@ -1873,13 +1900,16 @@ class App:
 
     def refresh_stale(self):
         """Keep ratings and popularity current, quietly, in the background."""
+        patches = {}
         for item in self.store.list():
             if item["source"] in ("tmdb", "mal") and time.time() - item.get("updated", 0) > REFRESH_AFTER:
                 try:
-                    self.refresh_metadata(item)
-                except Exception:  # noqa: BLE001 - one title's trouble (the list busy, a site down) isn't the others'
+                    self.refresh_metadata(item, patches)
+                except Exception:  # noqa: BLE001 - one title's trouble (a site down) isn't the others'
                     pass
+                self._saved_together(patches, 25)
                 time.sleep(1)
+        self._saved_together(patches)
 
     def _sources(self, item):
         """Every video for a title: from the downloads folder, plus its own folder if
@@ -2122,9 +2152,10 @@ class App:
         patch = {"last_played": time.time()}
         if series:
             videos, subtitles = self._sources(item)
-            keys = {}
+            keys, covers = {}, {}
             for (season, episode), v in sorted(scanner.episode_map(item, videos).items()):
                 keys.setdefault(v["path"], f"{season}:{episode}")
+                covers.setdefault(v["path"], []).append((season, episode))
             entries[0]["key"] = first_key or keys.get(path, path)
             first = next((v for v in videos if v["path"] == path), None)
             if first and first.get("torrent"):
@@ -2157,6 +2188,8 @@ class App:
         else:
             patch["local_file"] = path
         for e in entries:
+            if series and len(covers.get(e["path"]) or ()) > 1:
+                e["covers"] = covers[e["path"]]              # (one file, two episodes: watched together)
             e["label"] = self._label(item, e["key"])
             e["party"] = self._party_meta(item, e["key"])
             streamed = self.torrents.parse_url(e["path"])
@@ -2236,7 +2269,7 @@ class App:
         if entry.get("torrent"):
             self.torrents.finished_watching(entry["torrent"]["hash"], entry["torrent"]["index"])
         if item["format"] == "series" and ":" in key and key.replace(":", "").isdigit():
-            season, episode = (int(x) for x in key.split(":"))
+            season, episode = max([tuple(int(x) for x in key.split(":"))] + list(entry.get("covers") or ()))
             nxt = next_episode(dict(item, progress={"season": season, "episode": episode}))
             current = (item["progress"]["season"], item["progress"]["episode"])
             if nxt and nxt > current:
@@ -2371,8 +2404,8 @@ class App:
         if old and old.get("running"):
             return {"ok": True, "job": {k: v for k, v in old.items() if not k.startswith("_")}}
         series = item["format"] == "series"
-        season = int(body.get("season") or item["progress"]["season"] or 1) if series else None
-        episode = int(body.get("episode") or item["progress"]["episode"] or 1) if series else None
+        season = num(body.get("season"), item["progress"]["season"], 1) if series else None
+        episode = num(body.get("episode"), item["progress"]["episode"], 1) if series else None
         job = self._subjobs[item["id"]] = {"running": True, "stage": "Looking for subtitles…", "progress": 0.03,
                                           "asking": False, "error": "", "done": 0, "total": 0, "release": "",
                                           "episode": f"{season}:{episode}" if series else "movie",
@@ -2450,7 +2483,7 @@ class App:
         if now and not now.ended and now.item_id == item["id"] and (now.current() or {}).get("key") == key:
             now.send(["sub-add", path, "select", "Found subtitles", "en"])
             return now
-        local = self.local_info(item, season or 1, episode or 1)["target"]
+        local = self.local_info(item, num(season, 1), num(episode, 1))["target"]
         if local and not local.get("stream"):
             self.play(item, {"path": local["path"], "subtitle": path, "season": season, "episode": episode})
         elif self._video_sites(item):
@@ -3001,7 +3034,8 @@ class App:
         watch party left, and any program the app started ended."""
         for step in (lambda: self.player.session and self.player.session.stop(),
                      lambda: self.party and self.party.leave("closed the app"),
-                     self.torrents.shutdown, cdp.shutdown):
+                     # (what's being made for a phone: its ffmpeg doesn't go on without the app)
+                     self.web_jobs.close, self.web_copies.close, self.torrents.shutdown, cdp.shutdown):
             try:
                 step()
             except Exception:  # noqa: BLE001 - quitting goes on whatever happens
@@ -3170,8 +3204,10 @@ class App:
 
     def _online_linked(self, item, key, site):
         """One link per episode: the site that played it. A link to another site goes."""
-        links = dict(item.get("online_links") or {})
-        old = links.get(key)
+        try:
+            old = (self.store.get(item["id"]).get("online_links") or {}).get(key)
+        except KeyError:
+            return
         if old == site["id"]:
             return
         if old:
@@ -3179,11 +3215,14 @@ class App:
             season, episode = self._key_numbers(key)
             if gone and episode is not None:
                 self.scraper.unlink_episode(item["id"], gone, season, episode)
-        links[key] = site["id"]
-        try:
-            self.store.update(item["id"], {"online_links": links})
-        except KeyError:
-            pass
+        with self._links_lock:
+            # (read again just before it's written: several episodes are linked at once)
+            try:
+                links = dict(self.store.get(item["id"]).get("online_links") or {})
+                links[key] = site["id"]
+                self.store.update(item["id"], {"online_links": links})
+            except KeyError:
+                pass
 
     def _episode_keys(self, item, around=None):
         """Every episode of a series, in order ("season:episode"), as far as it's known."""
@@ -3212,8 +3251,8 @@ class App:
         if not self._video_sites(item):
             raise ApiError(f"add your own video site for {KIND_WORDS.get(item['type'], 'this')} in Settings first")
         series = item["format"] == "series"
-        season = max(0, int(body.get("season") or item["progress"]["season"] or 1)) if series else None
-        episode = max(1, int(body.get("episode") or item["progress"]["episode"] or 1)) if series else None
+        season = max(0, num(body.get("season"), item["progress"]["season"], 1)) if series else None
+        episode = max(1, num(body.get("episode"), item["progress"]["episode"], 1)) if series else None
         key = f"{season}:{episode}" if series else "movie"
         run = str(body.get("run") or "")
         with self._lock:
@@ -3224,6 +3263,17 @@ class App:
         track = str(body.get("track") or "")
         if not track and body.get("stream"):
             track = (str(body["stream"]).split(":") + ["", ""])[1]
+        if series:
+            # (Sub or Dub as last chosen in the player for this title - the next episodes too)
+            if track:
+                self._online_track[item["id"]] = track
+            else:
+                track = self._online_track.get(item["id"], "")
+
+        def over():
+            """Another play was asked for meanwhile (this title's or another's): that one opens."""
+            return (run and self._scrape_runs.get(item["id"]) != run) or self._play_seq != seq
+        gone = {"ok": False, "superseded": True, "error": "skipped"}
         try:
             site, found = self._episode_video(item, season, episode, track=track, prefer=str(body.get("site") or ""),
                                               pin=str(body.get("entry") or ""))
@@ -3233,9 +3283,8 @@ class App:
                 return {"ok": True, "player": "browser", "page": e.page, "note": str(e)}
             return {"ok": False, "error": str(e), "choices": e.choices, "page": e.page, "key": key}
         with self._lock:
-            if (run and self._scrape_runs.get(item["id"]) != run) or self._play_seq != seq:
-                # (another play was asked for meanwhile - this title's or another's: that one opens)
-                return {"ok": False, "superseded": True, "site": site["name"], "error": "skipped"}
+            if over():
+                return gone
         result = {"ok": True, "site": site["name"], "site_id": site["id"], "entry": found["entry"], "page": found["page"],
                   "key": key, "track": (found.get("stream") or {}).get("kind") or "sub", "stream": found.get("stream")}
         patch = {"last_played": time.time()}
@@ -3289,12 +3338,17 @@ class App:
         tried, refreshed, skip, streams = [], False, [], []
         while True:
             entries, first = self._online_playlist(item, site, entry)
-            session = self.player.play(self._session(mpv, item, entries, start, ["--pause"] if hold else (),
-                                                     first=first, playlist=series))
+            session = self._session(mpv, item, entries, start, ["--pause"] if hold else (), first=first, playlist=series)
+            with self._lock:
+                if over():
+                    return gone
+                self.player.play(session)
             self._online_found[(item["id"], key)] = (site, found, time.time())
             started, why = self._web_started(session)
             if started:
                 break
+            if session.closed_by_you() or over():
+                return gone                  # (closed while it loaded: that's that, not the next server)
             if not session.ended:
                 session.stop()               # (not left loading behind the next server - or a "couldn't play it")
             got = None
@@ -3597,7 +3651,7 @@ class App:
 
     def relink_episode(self, item, body):
         """A wrong episode: matched again on a site (or set to the page you give)."""
-        season, episode = int(body.get("season") or 1), int(body.get("episode") or 1)
+        season, episode = num(body.get("season"), 1), num(body.get("episode"), 1)
         key = f"{season}:{episode}" if item["format"] == "series" else "movie"
         sites = self._video_sites(item)
         sid = body.get("site") or (item.get("online_links") or {}).get(key) or (self._online_order(item, key)[0]["id"] if sites else "")
@@ -3694,8 +3748,8 @@ class App:
         if not sites:
             raise ApiError("add your own video site in Settings first")
         series = item["format"] == "series"
-        season = max(1, int(body.get("season") or 1)) if series else None
-        episode = max(1, int(body.get("episode") or 1)) if series else None
+        season = max(0, num(body.get("season"), 1)) if series else None
+        episode = max(1, num(body.get("episode"), 1)) if series else None
         key = f"{season}:{episode}" if series else "movie"
         site = next((x for x in sites if x["id"] == body.get("site")), None) or self._online_order(item, key)[0]
         track = "dub" if body.get("track") == "dub" else ("sub" if item["type"] == "anime" else "")
@@ -3991,7 +4045,7 @@ class App:
         version), with its progress told to the room. The next episode is found meanwhile."""
         source = syncplay.online_source(meta)
         series = item["format"] == "series"
-        season, episode = (meta.get("season") or 1, meta.get("episode") or 1) if series else (None, None)
+        season, episode = (num(meta.get("season"), 1), num(meta.get("episode"), 1)) if series else (None, None)
         key = f"{season}:{episode}" if series else "movie"
         label = meta.get("label") or self._label(item, key)
         report("preparing", 0.05, None, f"{label} - finding it on {source['name']}")
@@ -4117,7 +4171,7 @@ class App:
         if not str(meta.get("url") or "").lower().startswith(("http://", "https://")):
             return None
         series = item["format"] == "series"
-        key = f'{meta.get("season") or 1}:{meta.get("episode") or 1}' if series else "movie"
+        key = f'{num(meta.get("season"), 1)}:{num(meta.get("episode"), 1)}' if series else "movie"
         return {"path": meta["url"], "sub": None, "key": key, "web": True, "referer": meta.get("referer") or "",
                 "headers": {k: str(v) for k, v in (meta.get("headers") or {}).items() if k in ("Origin", "User-Agent", "Cookie")},
                 "label": self._label(item, key), "party": self._party_meta(item, key), "item_id": item["id"]}
@@ -4423,13 +4477,18 @@ class Handler(BaseHTTPRequestHandler):
         self.app.remote.awake.poke()
         return False
 
-    def _send(self, status, body: bytes, content_type, extra=None):
+    def _send(self, status, body: bytes, content_type, extra=None, cache="no-store"):
+        extra = dict(extra or {})
+        if self.remote and len(body) > 1024 and "Content-Encoding" not in extra and _PACKS.match(content_type) \
+                and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            body = gzip.compress(body, 5)
+            extra.update({"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
-        for k, v in (extra or {}).items():
+        for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -4654,8 +4713,19 @@ class Handler(BaseHTTPRequestHandler):
                "script-src 'self'; connect-src 'self' blob:; "
                # (videos saved on a phone play from blob: addresses, and so does hls.js's stream)
                "media-src 'self' blob:; worker-src 'self' blob:")
-        self._send(HTTPStatus.OK, target.read_bytes(), ctype,
-                   {"Content-Security-Policy": csp, "Referrer-Policy": "strict-origin-when-cross-origin"})
+        extra = {"Content-Security-Policy": csp, "Referrer-Policy": "strict-origin-when-cross-origin"}
+        st = target.stat()
+        extra["ETag"] = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if self.headers.get("If-None-Match") == extra["ETag"]:
+            return self._send(HTTPStatus.NOT_MODIFIED, b"", ctype, extra, cache="no-cache")
+        body = target.read_bytes()
+        if self.remote and _PACKS.match(ctype) and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            kept = _packed.get(str(target))
+            if not kept or kept[0] != extra["ETag"]:
+                kept = _packed[str(target)] = (extra["ETag"], gzip.compress(body, 6))
+            body = kept[1]
+            extra.update({"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        self._send(HTTPStatus.OK, body, ctype, extra, cache="no-cache")
 
     # ---- API
 
@@ -4670,7 +4740,7 @@ class Handler(BaseHTTPRequestHandler):
         self.app.retry_sync()
         out = {"items": self.app.store.list(), "collections": self.app.store.collections(),
                "status": self.app.status(), "library": self.app.library.state(),
-               "version": self._version()}
+               "version": self._version(), "places": self.app.store.places}
         if self.device:
             out["device"] = self.app.remote.devices.public(self.device)
         return out
@@ -4679,7 +4749,10 @@ class Handler(BaseHTTPRequestHandler):
         """Polled by the window, so changes from the other computer (or new
         downloads) show up - and, on this computer, a phone asking to connect."""
         self.app.retry_sync()
-        out = {"version": self._version()}
+        out = {"version": self._version(), "places": self.app.store.places}
+        since = self.query.get("places", "")
+        if since.isdigit() and int(since) != self.app.store.places:
+            out["moved"] = self.app.store.moved_since(int(since))
         if not self.remote:
             out["pair"] = self.app.remote.devices.waiting()
             ask = self.app._title_ask
@@ -5448,7 +5521,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_party_start(self, body):
         item = self.app.item(str(body["item_id"])) if body.get("item_id") else None
-        return self.app.party_start(item, int(body.get("season") or 1), int(body.get("episode") or 1),
+        return self.app.party_start(item, num(body.get("season"), 1), num(body.get("episode"), 1),
                                     str(body.get("path") or ""), str(body.get("source") or ""), str(body.get("site") or ""),
                                     how=str(body.get("how") or ""))
 
@@ -5585,6 +5658,8 @@ class Handler(BaseHTTPRequestHandler):
             patch["in_watched"] = (item.get("in_watched") or time.time()) if body["watched"] else None
             if body["watched"]:
                 patch["watching"] = False                # (finished: off Currently watching)
+        if "favorite" in body:
+            patch["favorite"] = (item.get("favorite") or time.time()) if body["favorite"] else None
         if "watching" in body:
             patch["watching"] = bool(body["watching"])
         if "review" in body:
@@ -5667,7 +5742,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_download_full(self, body, item_id):
         """An episode (or the film) downloaded whole now, without playing it."""
         item = self.app.item(item_id)
-        key = f'{int(body.get("season") or 1)}:{int(body.get("episode") or 1)}' if item["format"] == "series" else "movie"
+        key = f'{num(body.get("season"), 1)}:{num(body.get("episode"), 1)}' if item["format"] == "series" else "movie"
         if item["format"] == "series":
             ep = self.app.torrents.episodes(item).get(key)
         else:
@@ -5826,8 +5901,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("add the site's search link first")
         item = self.app.item(str(body.get("item_id") or ""))
         series = item["format"] == "series"
-        return self.app.scraper.diagnose(site, item, int(body.get("season") or 1) if series else None,
-                                         int(body.get("episode") or 1) if series else None)
+        return self.app.scraper.diagnose(site, item, num(body.get("season"), 1) if series else None,
+                                         num(body.get("episode"), 1) if series else None)
 
     def api_play_scraped(self, body, item_id):
         return self.app.play_scraped(self.app.item(item_id), body)
@@ -6040,12 +6115,15 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("collection not found", HTTPStatus.NOT_FOUND) from None
         return {"ok": True}
 
-    def api_get_settings(self, body):
-        settings = self.app.settings.get()
+    def _shown_settings(self, settings):
+        """The settings as they're sent: to a phone, without the keys (only that they're set)."""
         if self.remote:
             settings = dict(settings, **{k: MASK for k in SECRET_SETTINGS if settings.get(k)},
                             ai_custom=[dict(x, key=MASK if x.get("key") else "") for x in settings.get("ai_custom") or []])
-        return {"settings": settings, "status": self.app.status(),
+        return settings
+
+    def api_get_settings(self, body):
+        return {"settings": self._shown_settings(self.app.settings.get()), "status": self.app.status(),
                 "browsers": launcher.list_browsers(), "players": launcher.list_players()}
 
     def api_put_settings(self, body):
@@ -6083,7 +6161,7 @@ class Handler(BaseHTTPRequestHandler):
         if any(k in body for k in ("phone_access", "phone_port", "phone_keep_awake")):
             self.app.remote.start()
             self.app.remote.refresh()
-        return {"settings": settings, "status": self.app.status()}
+        return {"settings": self._shown_settings(settings), "status": self.app.status()}
 
     def api_test_settings(self, body):
         return metadata.test_keys(self.app.settings.get())
@@ -6193,12 +6271,30 @@ def remote_listener(app: App, ip: str, port: int):
     return server
 
 
-def make_server(app: App, port: int):
+class _OnlyServer(ThreadingHTTPServer):
+    """On Windows two programs can listen on one port with SO_REUSEADDR: this one can't be
+    doubled (a second start of the app finds the port taken)."""
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def make_server(app, port: int):
+    """The app's own server. `app` None: the port is taken now, the app given later (serve_app)."""
     handler = type("BoundHandler", (Handler,), {"app": app})
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
-    server.daemon_threads = True
-    app.torrents.port = server.server_address[1]     # for the stream links the player opens
+    server = _OnlyServer(("127.0.0.1", port), handler)
+    if app is not None:
+        serve_app(server, app)
     return server
+
+
+def serve_app(server, app: App):
+    server.RequestHandlerClass.app = app
+    app.torrents.port = server.server_address[1]     # for the stream links the player opens
 
 
 def start_background_refresh(app: App):

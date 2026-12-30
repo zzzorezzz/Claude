@@ -235,6 +235,7 @@ class Session:
         """`playlist`: every entry goes to mpv as one playlist (a whole season, each found
         when it opens), starting at entries[first]; titles and subtitles are set as each opens."""
         self.mpv, self.item_id, self.entries = mpv, item_id, entries
+        playlist = playlist or len(entries) > 40     # (more don't fit on a command line)
         self.playlist, self._seek_to = playlist, (start if playlist and start else 0)
         self.start_at, self.extra_args, self.audio_langs = start, list(extra_args), audio_langs
         self.on_progress = on_progress or (lambda *a: None)
@@ -251,7 +252,10 @@ class Session:
         self._between, self._held, self._opened_at = False, {}, 0.0
         self.loaded = False          # the current entry's file is open (its extra tracks can be added)
         self.connected, self.error, self.ended = False, "", False
+        self.stopping = False        # closed by the app (stop)
         self.done = set()
+        self._untold = []            # watched to the end, but the list couldn't be written: told again
+        self._untold_at = 0.0
         self.proc = None
         self._last_save = 0.0
         tag = uuid.uuid4().hex[:10]
@@ -314,9 +318,24 @@ class Session:
 
     def _save(self, force=False):
         entry = self.current()
+        if self._untold and time.monotonic() - self._untold_at > 5:
+            self._tell_finished()
         if entry and self.pos is not None and (force or time.monotonic() - self._last_save >= SAVE_EVERY):
             self._last_save = time.monotonic()
-            self.on_progress(self.item_id, entry, self.pos, self.dur)
+            try:
+                self.on_progress(self.item_id, entry, self.pos, self.dur)
+            except Exception:  # noqa: BLE001 - (the list's file is held by another program: again in a few seconds)
+                self._last_save -= SAVE_EVERY - 4
+
+    def _tell_finished(self):
+        """Episodes watched to their end that the list doesn't know of yet."""
+        self._untold_at = time.monotonic()
+        for entry in list(self._untold):
+            try:
+                self.on_finished(self.item_id, entry)
+            except Exception:  # noqa: BLE001 - told again later
+                return
+            self._untold.remove(entry)
 
     def _wrap_up_current(self, reached_end=False):
         entry = self.current()
@@ -324,7 +343,8 @@ class Session:
             return
         if reached_end or finished(self.pos, self.dur):
             self.done.add(entry["key"])
-            self.on_finished(self.item_id, entry)
+            self._untold.append(entry)
+            self._tell_finished()
         else:
             self._save(force=True)
 
@@ -407,8 +427,15 @@ class Session:
                     self.proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     pass
-            self._wrap_up_current()
-            self.ended = True
+            try:
+                self._wrap_up_current()
+                for _ in range(6):               # (the last chance to tell it: a cloud app lets go in a moment)
+                    if not self._untold:
+                        break
+                    time.sleep(1)
+                    self._tell_finished()
+            finally:
+                self.ended = True
             if getattr(self, "_listing", None):
                 try:
                     self._listing.unlink()           # (the playlist mpv was given: not left behind)
@@ -560,8 +587,14 @@ class Session:
                 ["loadfile", entry["path"], "replace"]]
         return self.send(*cmds)
 
+    def closed_by_you(self):
+        """Whether it ended because its window was closed (or the app closed it) - not because
+        what it was given wouldn't play."""
+        return self.ended and (self.stopping or (self.proc is not None and self.proc.poll() == 0))
+
     def stop(self):
         """Close the player window (saving your place first)."""
+        self.stopping = True
         self._save(force=True)
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
