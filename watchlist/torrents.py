@@ -670,10 +670,20 @@ class Torrents:
             # (while libtorrent checks the files after a start they look unfinished: what it had
             # finished before counts too)
             self._note_have()
-            done = [(self.path_of(rec, f), f["path"]) for f in rec.get("files") or [] if self._finished(rec, f)]
+            files = rec.get("files") or []
+            done = [(self.path_of(rec, f), f["path"]) for f in files if self._finished(rec, f)]
+            # (noted as whole, yet short on the disk: its last bytes are still being written)
+            writing = [f for f in files if (rec.get("have") or {}).get(str(f["index"])) and not self._finished(rec, f)
+                       and os.path.isfile(self.path_of(rec, f))]
             folder = self.app.settings.get()["downloads_folder"]
             target = Path(folder) if folder and os.path.isdir(folder) else self.dir / "kept"
         self.remove(h, delete_files=False)
+        until = time.time() + 6              # (libtorrent writes what it still holds as the torrent goes)
+        while writing and time.time() < until:
+            done += [(self.path_of(rec, f), f["path"]) for f in writing if self._finished(rec, f)]
+            writing = [f for f in writing if not self._finished(rec, f)]
+            if writing:
+                time.sleep(0.2)
         kept, stay = [], []
         for path, rel in done:
             (kept if _keep_file(path, target / rel) else stay).append(path)

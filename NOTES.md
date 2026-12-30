@@ -1,5 +1,17 @@
 # Notes: where we left off, and how the builds work
 
+## Round 1.6 (2026-12-30): read again from the ground up; motion
+
+Docs: `dist/1.6/`. Tests: `tests/test_round19.py`. Four independent reviews of the whole app (59 findings), then two of the 1.6 diff (12 interface, 11 Python): all fixed unless listed under "Not done".
+
+- **Motion** (`web/motion.js`, loaded before phone.js; "Motion" section at the end of `style.css`): the ten animations of the user's video. `glideAll` (highlight in `.nav`/tabs/segments), `holdButton` (700 ms; `confirmModal` uses it when the ok label starts with Delete/Remove/End/Stop sharing/Sign out), `buttonWorks` (`api()` marks the pressed button), `menuGrowsFrom`/`menuGoes`, `swinging`, elastic pull (wheel; not on Apple, which has its own), `heartHTML`. Closing windows move to `#modal-out` for 170 ms - style both with `:is(#modal-root, #modal-out) .overlay`. A new web file needs `sw.js`, `remote.py` SHELL and `__main__.py`'s web_files check.
+- **Interface**: `setView` skips identical HTML (`view._html`) - anything else that writes `#view` must go through it; `setHTML` likewise for lists. `/api/version?places=` + `moved` (places saved without a new list version). Favourites = item `favorite` (time or null), synced.
+- **Finder**: `_plain_score` (names that are only numbers/common words), `_own_years`, `counts_on` (a whole show's page numbered on through the seasons), `_begin`/`_chosen` (your pick isn't undone by a lookup already going), `webtools.carried(fn, stop)`/`stopped()` (losers of a race stop; nothing they read is remembered), `no_such_button` (quick Sub: given up in the same page; only the page script's NO_CLICK counts towards `no_sub_switch`), a page with no video and no servers is opened once more.
+- **Data**: `config.read_json` waits for a held file, then `UNREADABLE` -> `write_json` keeps it as `.kept-<time>`; `Torrents._take_back` merges a kept `torrents.json` on the next start (renamed `.back-`), and nothing's deleted while `unread`. `store._open()` before any change; `update_many` patches carry `_of` (source, id).
+- **Party**: a dropped connection rejoins for 60 s from when it was lost (`_lost_at`, until a Hello); a guest back before the host waits (`_no_host`); a host leaving says status "ended".
+- **Server**: `_OnlyServer` takes the port exclusively (a second copy finds it taken); gzip + ETag for the phone's listener; `_shown_settings` masks keys to phones in GET and PUT.
+- **Not done**: subtitles that arrive after the 8 s wait aren't added later; ffmpeg isn't throttled on long phone films; Miruro subtitles on Android.
+
 ## Round 1.5 (2026-12-27): the early end, faster finding, airing shows, the whole app judged
 
 Docs: `dist/1.5/`. Tests: `tests/test_round18.py` (real-mpv ones need `WATCHLIST_MPV` + `packaging/ffmpeg`).

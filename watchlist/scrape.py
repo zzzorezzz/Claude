@@ -2589,9 +2589,11 @@ class Scraper:
                 # nothing but its menus: "Trending", "Schedule"...).
                 got = self._renderer()(url, cards=True)
                 shown = candidates(parse(got[0], got[1]), got[1]) if got and not _browser_error(got[1]) else []
-                if not shown and not clear.is_set():
-                    # (a hidden browser just started, or a page that answered with its error page:
-                    # its results are often there the second time)
+                bare = len(shown) <= 3 and q == queries[0] and max(
+                    [score(n, wanted) for c in shown for n in c["names"]] or [0]) < 50
+                if (not shown or bare) and not clear.is_set():
+                    # (a hidden browser just started, a page that answered with its error page, or one
+                    # with next to nothing on it yet: its results are often there the second time)
                     got = self._renderer()(url, cards=True)
                     shown = candidates(parse(got[0], got[1]), got[1]) if got and not _browser_error(got[1]) else []
                 if got:
@@ -3385,9 +3387,10 @@ class Scraper:
                 self._save()
             if not got and switch and switch["id"] == "switch:sub":
                 # (pressing its Sub got nothing: the page as it plays by itself - Sub, on most sites -
-                # unless it was left to play by itself already, there being nothing to press)
+                # unless it was left to play by itself already, there being nothing to press. One that
+                # played nothing and listed no servers was stuck: opened again, once)
                 switch = None
-                if not last.get("gave_up"):
+                if not last.get("gave_up") or not last.get("servers"):
                     got = self._catch_stream(auto_url, None)
             auto_missed = not got and switch is None and auto_url == page_url
             listed = [] if got else getattr(self._here, "missed_servers", [])

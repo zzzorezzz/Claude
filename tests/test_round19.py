@@ -153,6 +153,18 @@ class FinderTest(unittest.TestCase):
         self.assertEqual(ranked[0]["name"], "One Piece")
         self.assertLess(time.time() - t, 2)
 
+    def test_a_results_page_with_nothing_on_it_yet_is_looked_at_again(self):
+        pages = ['<a href="/latest">Episode</a>', '<a href="/anime/one-piece">One Piece</a>']
+        self.s.can_render, seen = (lambda: True), []
+
+        def render(url, cards=False):
+            seen.append(url)
+            return pages[min(len(seen), 2) - 1], url
+        self.s.render = render
+        with mock.patch.object(scrape, "fetch", return_value=("", "https://site.test/search")):
+            self.assertEqual(self.s.search(SITE, self.item, 1)[0]["name"], "One Piece")
+        self.assertEqual(len(seen), 2)
+
     def test_once_a_server_plays_the_others_stop_looking(self):
         stop, seen = threading.Event(), []
         run = webtools.carried(lambda: (stop.set(), seen.append(webtools.stopped())), stop)
@@ -167,6 +179,24 @@ class FinderTest(unittest.TestCase):
         self.assertFalse(webtools.no_such_button({"clicked_at": now}, [("v", {}, now - 9)], now - 30))
         self.assertTrue(webtools.waited_enough(None, {}, [("v", {}, now - 9)], now - 10))
         self.assertFalse(webtools.waited_enough({"label": "HD-1"}, {"clicked_at": now}, [("v", {}, now - 9)], now - 10))
+
+    def test_a_page_that_got_stuck_is_opened_once_more(self):
+        item, good = dict(series(), id="i"), {"url": "https://cdn.test/v.m3u8", "headers": {}, "subs": [], "servers": []}
+        for servers, opens in (([], 2), ([{"label": "HD-1", "kind": "sub", "on": True}], 1)):
+            s, asked = scrape.Scraper(tempfile.mkdtemp()), []
+
+            def catch(url, click=None):
+                asked.append((click or {}).get("label"))
+                return good if len(asked) > 1 else {"url": "", "headers": {}, "subs": [], "servers": servers, "gave_up": True}
+            s.catch, s.can_catch = catch, lambda: True
+            with mock.patch.object(s, "episode_page", return_value=("https://s.test/ep-1", [], "e")), \
+                    mock.patch.object(scrape, "fetch", return_value=("<html></html>", "https://s.test/ep-1")), \
+                    mock.patch.object(scrape, "qualities", return_value=[]), mock.patch.object(s, "_check_caught", side_effect=lambda *a, **k: dict(good, referer="")):
+                try:
+                    s.resolve(SITE, item, 1, 1)
+                except scrape.ScrapeError:
+                    pass
+            self.assertEqual([a for a in asked[:2] if a in ("Sub", None)], ["Sub", None][:opens], servers)
 
     def test_a_connection_cut_half_way_is_the_sites_trouble(self):
         r = mock.MagicMock()
@@ -386,6 +416,18 @@ class FilesTest(AppTest):
         (folder / "torrents.json.kept-2").write_text("not a list")
         t._take_back({})
         self.assertTrue(t.unread)                                 # (can't be read: nothing's deleted)
+
+    def test_an_episode_still_being_written_as_its_torrent_goes_is_kept(self):
+        t = self.app.torrents
+        folder = self.dir / "tor"
+        folder.mkdir()
+        (folder / "ep.mkv").write_bytes(b"x" * 60)                  # (its last 40 bytes not on the disk yet)
+        t.records["h"] = {"hash": "h", "save_path": str(folder), "files": [{"path": "ep.mkv", "index": 0, "size": 100}], "have": {"0": True}}
+        with mock.patch.object(t, "complete", return_value=False), mock.patch.object(t, "_note_have"):
+            threading.Timer(0.6, lambda: (folder / "ep.mkv").write_bytes(b"x" * 100)).start()
+            got = t.remove_keeping("h")
+        self.assertEqual(got["kept"], 1)
+        self.assertEqual((t.dir / "kept" / "ep.mkv").stat().st_size, 100)
 
     def test_two_streams_can_read_the_same_piece(self):
         t = torrents.Torrents.__new__(torrents.Torrents)
