@@ -655,6 +655,9 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 if webtools.failed_page(opts, videos()):
                     page.go(url)
                     deadline = time.time() + timeout
+                if webtools.press_again(click, opts, videos()):
+                    page.go(url)
+                    deadline = time.time() + timeout
                 if webtools.came_to_nothing(opts, videos(), deadline - timeout, quick):
                     break
                 if quick and webtools.no_such_button(opts, videos(), deadline - timeout):
@@ -693,6 +696,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                     "pictures": [p for p in opts["pictures"] if p not in {f[0] for f in found}],
                     "listed": list(opts.get("listed") or []), "where": opts.get("where"),
                     "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at")),
+                    "old_list": webtools.list_is_old(opts),
                     "videos": [f[0] for f in found]}
         except (CDPError, OSError):
             return None

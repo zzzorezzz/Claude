@@ -125,6 +125,8 @@ class App:
         self.player = player.Player()
         self._related_path = self.data_dir / "related.json"
         self._related = read_json(self._related_path, {})
+        self._covers_path = self._related_path.with_name("covers.json")
+        self._covers_lock = threading.Lock()
         self._related_lock = threading.Lock()
         self.anime_index = discover.AnimeIndex(self.data_dir / "anime_index.json")
         self.torrents = torrents_mod.Torrents(self, self.data_dir)
@@ -574,6 +576,25 @@ class App:
             patch["seasons"] = [dict(item["seasons"][0], episodes=total)] + item["seasons"][1:]
             patch["episodes_total"] = total
         return patch
+
+    COVERS_FOR = 30 * 86400
+
+    def covers(self, urls):
+        """Other covers (AniList's) for MyAnimeList ones the window couldn't load - some networks
+        can't reach its picture server at all: {cover: another}. Kept a month."""
+        urls = [u for u in urls if isinstance(u, str) and "myanimelist.net/" in u][:200]
+        ids = {i.get("poster"): str(i["source_id"]) for i in self.store.list() if i.get("source") == "mal" and i.get("poster")}
+        ids = {u: ids.get(u) or metadata.COVER_IDS.get(u) for u in urls}
+        with self._covers_lock:
+            kept = read_json(self._covers_path, {})
+            now = time.time()
+            missing = {n for n in ids.values() if n and now - (kept.get(n) or {}).get("at", 0) > self.COVERS_FOR}
+            if missing:
+                got = metadata.anilist_covers(missing)
+                if got:
+                    kept.update({n: {"url": u, "at": now} for n, u in got.items()})
+                    write_json(self._covers_path, kept, compact=True)
+        return {"covers": {u: kept[n]["url"] for u, n in ids.items() if n and (kept.get(n) or {}).get("url")}}
 
     def latest(self):
         """New and coming episodes of the shows in your list: out in the last 10 days and not
@@ -3119,7 +3140,7 @@ class App:
     def _online_find(self, item, season, episode, track="", prefer="", pin="", fresh=False, skip=()):
         """(site, found) from the first site that has the episode; OnlineError if none does."""
         key = f"{season}:{episode}" if item["format"] == "series" else "movie"
-        errors, choices, page = [], None, ""
+        errors, choices, page, instead = [], None, "", None
         sites = [x for x in self._online_order(item, key, prefer) if x["id"] not in skip]
         if pin:
             sites = sites[:1]                 # (a title you picked on that site: only there)
@@ -3132,6 +3153,8 @@ class App:
                 found = self.scraper.resolve(site, item, season, episode, pin=pin, track=track, fresh=fresh)
             except scrape.ScrapeError as e:
                 errors.append(f"{site['name']}: {e}")
+                if site is sites[0]:
+                    instead = {"site": site["name"], "missing": e.missing}
                 page = page or e.page
                 if e.choices and choices is None:
                     choices = {"site": site["id"], "site_name": site["name"], "choices": e.choices, "question": str(e)}
@@ -3140,9 +3163,11 @@ class App:
                 import traceback
                 traceback.print_exc()
                 errors.append(f"{site['name']}: {e}")
+                if site is sites[0]:
+                    instead = {"site": site["name"], "missing": ""}
                 continue
             self._online_linked(item, key, site)
-            return site, found
+            return site, dict(found, instead=instead) if instead and site is not sites[0] else found
         raise OnlineError("; ".join(errors) or "no video site in Settings has it", choices, page)
 
     RACE_WAIT = 90       # seconds the first site gets, once another has the video ("mine" in Settings)
@@ -3193,6 +3218,9 @@ class App:
         if winner is not None:
             got = results[winner["id"]][1]
             self._online_linked(item, key, winner)
+            head = results.get(first)
+            if wait and winner["id"] != first and head and head[0] == "error":       # (yours in order: the first hadn't)
+                got = dict(got, instead={"site": sites[0]["name"], "missing": getattr(head[1], "missing", "")})
             return winner, got
         errors, choices, page = [], None, ""
         for site in sites:
@@ -3248,6 +3276,16 @@ class App:
         return (f"http://127.0.0.1:{self.torrents.port}/online/{self.torrents.token}/{item['id']}/{season}/{episode}"
                 f"?{urllib.parse.urlencode({'site': site['id'], 'track': track or ''})}")
 
+    @staticmethod
+    def _instead(item, found, site):
+        """Why it plays from another site than the one chosen, in a line ("" when it doesn't)."""
+        was = (found or {}).get("instead")
+        if not was or was["site"] == site["name"]:
+            return ""
+        why = {"title": f"{was['site']} doesn't have {item['title']}",
+               "episode": f"{was['site']} doesn't have this episode"}.get(was["missing"]) or f"{was['site']} couldn't play it just now"
+        return f"{why} - playing it from {site['name']} instead"
+
     def play_scraped(self, item, body):
         """Find the episode (or film) on your video sites and play it: the first site
         that has it, in the player (with the season around it as its playlist, each
@@ -3299,7 +3337,8 @@ class App:
             if over():
                 return gone
         result = {"ok": True, "site": site["name"], "site_id": site["id"], "entry": found["entry"], "page": found["page"],
-                  "key": key, "track": (found.get("stream") or {}).get("kind") or "sub", "stream": found.get("stream")}
+                  "key": key, "track": (found.get("stream") or {}).get("kind") or "sub", "stream": found.get("stream"),
+                  "instead": self._instead(item, found, site)}
         patch = {"last_played": time.time()}
         if series and season:                # (a special - season 0 - doesn't move where you are in the show)
             patch["progress"] = {"season": season, "episode": episode}
@@ -3389,12 +3428,15 @@ class App:
             else:
                 self._online_found.pop((item["id"], key), None)
                 # ...then the next site.
+                was = found.get("instead") or {"site": site["name"], "missing": ""}
                 skip.append(site["id"])
                 streams = []
                 try:
                     site, found = self._online_find(item, season, episode, track=track, skip=skip)
                 except OnlineError as e:
                     return dict(result, ok=False, error="; ".join(tried + [str(e)]), tried=tried, choices=e.choices)
+                found = dict(found, instead=was)
+                result["instead"] = self._instead(item, found, site)
             entry = self._web_entry(item, site, key, found)
             result.update(site=site["name"], site_id=site["id"], entry=found["entry"], page=found["page"],
                           stream=found.get("stream"))
@@ -3407,9 +3449,12 @@ class App:
         if series:
             threading.Thread(target=self._link_around, args=(item["id"], site, key, session), daemon=True).start()
         check = self.title_check(item, site["id"], season)
+        told = [result["instead"]] if result["instead"] else []
         if check:
             year = f" ({check['year']})" if check.get("year") and str(check["year"]) not in check["name"] else ""
-            session.send(["show-text", f"From {site['name']}: {check['name']}{year}\nThe wrong title? Press Shift+W", 7000])
+            told += [f"From {site['name']}: {check['name']}{year}", "The wrong title? Press Shift+W"]
+        if told:
+            session.send(["show-text", "\n".join(told), 7000])
         return dict(result, player="mpv", resumed_at=start, file=entry["name"], tried=tried, check=check)
 
     def title_check(self, item, site_id, season=None, mark=True, asked=False):
@@ -3514,6 +3559,9 @@ class App:
             for e in playing.entries:
                 if e.get("key") == key and e.get("online"):
                     e["party"] = details
+        told = self._instead(item, found, site)
+        if told and playing is not None and not playing.ended:
+            playing.send(["show-text", told, 7000])
         threading.Thread(target=self._link_around, args=(item_id, site, key, playing), daemon=True).start()
         sent = getattr(playing, "web_headers", None) if playing is not None and not launcher.ANDROID else None
         if sent is not None and ".m3u8" in found["url"].lower():
@@ -4341,6 +4389,7 @@ class Handler(BaseHTTPRequestHandler):
         ("GET", r"/api/player", "player_status"),
         ("POST", r"/api/player/vlc", "player_vlc"),
         ("POST", r"/api/player/stop", "player_stop"),
+        ("POST", r"/api/covers", "covers"),
         ("GET", r"/api/library", "library"),
         ("POST", r"/api/library/rescan", "library_rescan"),
         ("POST", r"/api/library/answer", "library_answer"),
@@ -5916,6 +5965,10 @@ class Handler(BaseHTTPRequestHandler):
         series = item["format"] == "series"
         return self.app.scraper.diagnose(site, item, num(body.get("season"), 1) if series else None,
                                          num(body.get("episode"), 1) if series else None)
+
+    def api_covers(self, body):
+        urls = body.get("urls")
+        return self.app.covers(urls if isinstance(urls, list) else [])
 
     def api_play_scraped(self, body, item_id):
         return self.app.play_scraped(self.app.item(item_id), body)

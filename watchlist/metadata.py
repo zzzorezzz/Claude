@@ -410,6 +410,33 @@ def anilist_airing(mal_ids):
     return out
 
 
+COVER_IDS = {}             # MyAnimeList cover -> its title's number (for another cover when its server can't be reached)
+
+
+def anilist_covers(mal_ids):
+    """AniList's covers of anime by MyAnimeList's numbers (nothing else is sent): {mal id: address,
+    "" when it has none}. Only what was answered: nothing for the rest when it can't be reached."""
+    import json
+    ids, out = sorted({int(x) for x in mal_ids if str(x).isdigit()}), {}
+    query = """query ($ids: [Int]) { Page(perPage: 50) { media(idMal_in: $ids, type: ANIME) { idMal coverImage { extraLarge large } } } }"""
+    for i in range(0, len(ids), 50):
+        body = json.dumps({"query": query, "variables": {"ids": ids[i:i + 50]}}).encode()
+        req = urllib.request.Request(ANILIST, data=body, headers={"Content-Type": "application/json", "Accept": "application/json",
+                                                                   "User-Agent": "WatchAnything"})
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=ssl_context()) as r:
+                data = json.loads(r.read(4 << 20).decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            return out
+        out.update({str(n): "" for n in ids[i:i + 50]})
+        for m in ((data.get("data") or {}).get("Page") or {}).get("media") or []:
+            pic = m.get("coverImage") or {}
+            url = pic.get("extraLarge") or pic.get("large") or ""
+            if m.get("idMal") and url.startswith("https://"):
+                out[str(m["idMal"])] = url
+    return out
+
+
 MAL_STATUS = {"finished_airing": "Finished airing", "currently_airing": "Currently airing",
               "not_yet_aired": "Not yet aired"}
 
@@ -438,7 +465,12 @@ class MAL:
     @staticmethod
     def _picture(a):
         pic = a.get("main_picture") or {}
-        return pic.get("large") or pic.get("medium") or ""
+        url = pic.get("large") or pic.get("medium") or ""
+        if url and a.get("id"):
+            if len(COVER_IDS) > 20000:
+                COVER_IDS.clear()
+            COVER_IDS[url] = str(a["id"])
+        return url
 
     def _summary(self, a):
         title, romaji, _ = self._titles(a)

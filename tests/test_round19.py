@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from watchlist import cdp, config, hlsfix, party, player, remote, scrape, subfinder, torrents, webplay, webtools
+from watchlist import cdp, config, hlsfix, metadata, party, player, remote, scrape, subfinder, torrents, webplay, webtools
 from watchlist.server import App, make_server, num, remote_listener
 from watchlist.store import Busy, Store, new_item
 from tests.fake_syncplay import FakeSyncplayServer
@@ -202,6 +202,47 @@ class FinderTest(unittest.TestCase):
                     pass
             self.assertEqual([a for a in asked[:2] if a in ("Sub", None)], ["Sub", None][:opens], servers)
 
+    def test_sub_pressed_counts_when_the_pages_list_was_told_before_it(self):
+        """FLCL on Miruro, from its dub: the list still said "dub", so its sub was thrown away."""
+        dub = [{"label": "sun DL", "kind": "dub", "on": True, "frame": ""}, {"label": "bee", "kind": "dub", "on": False, "frame": ""}]
+        both = [dict(dub[0]), {"label": "sun S-SUB", "kind": "sub", "on": False, "frame": ""}]
+        item = dict(series(source_id="227", title="FLCL", seasons=((1, 6),)), id="i1")
+        page = "https://site.test/watch/flcl?ep=1"
+
+        def played(catches, track="sub", skip=()):
+            with tempfile.TemporaryDirectory() as tmp:
+                scraper, opened = scrape.Scraper(Path(tmp) / "m.json"), []
+                scraper.render = None
+
+                def catch(url, click=None):
+                    opened.append((click or {}).get("label", "") + ("clean" if webtools._clean() else ""))
+                    return dict({"headers": {}, "subs": []}, **catches[min(len(opened), len(catches)) - 1])
+                scraper.catch = catch
+                with mock.patch.object(scraper, "episode_page", lambda *a: (page, {"url": page, "name": "FLCL"}, [])), \
+                        mock.patch.object(scraper, "_check_caught", lambda caught, headers, *a: {
+                            "url": caught["url"], "referer": page, "headers": {}, "servers": caught.get("servers") or [], "qualities": []}), \
+                        mock.patch.object(scrape, "site_subtitles", lambda *a, **k: []), \
+                        mock.patch.object(scrape, "fetch", lambda url, **k: ("<html><body>x</body></html>", url)):
+                    got = scraper.resolve(SITE, item, 1, 1, track=track, skip=skip)
+                return got["url"][-5:], (got["stream"] or {}).get("kind"), opened
+        sub, dubbed = "https://v.test/s.mp4", "https://v.test/d.mp4"
+        self.assertEqual(played([{"url": sub, "servers": dub, "pressed": True, "old_list": True}]), ("s.mp4"[-5:], "sub", ["Sub"]))
+        # (nothing pressed and it says dub: that's what it remembers playing - opened without that)
+        self.assertEqual(played([{"url": ""}, {"url": dubbed, "servers": dub}, {"url": sub, "servers": [dict(both[1], on=True)]}]), ("s.mp4", "sub", ["Sub", "", "clean"]))
+        # (still the dub: the sub server it lists is pressed)
+        self.assertEqual(played([{"url": dubbed, "servers": both}, {"url": dubbed, "servers": both}, {"url": sub, "pressed": True}])[:2], ("s.mp4", "sub"))
+        # (a title that only has a dub plays it, and says so)
+        self.assertEqual(played([{"url": dubbed, "servers": dub}])[:2], ("d.mp4", "dub"))
+        now = time.time()
+        self.assertTrue(webtools.list_is_old({"clicked_at": now, "servers_at": now - 1}))
+        self.assertFalse(webtools.list_is_old({"clicked_at": now - 2, "servers_at": now}))
+        self.assertFalse(webtools.list_is_old({"servers_at": now}))
+        stuck = {"clicked_at": now - 11}
+        self.assertTrue(webtools.press_again({"label": "Dub", "kind": "dub", "exact": True}, stuck, []))
+        stuck["clicked_at"] = now - 11
+        self.assertFalse(webtools.press_again({"label": "Dub", "kind": "dub", "exact": True}, stuck, []))      # (once)
+        self.assertFalse(webtools.press_again({"label": "HD-2", "kind": "sub"}, {"clicked_at": now - 11}, []))
+
     def test_a_page_whose_connection_drops_is_opened_again_at_once(self):
         def opened(answers):
             page = cdp._Page.__new__(cdp._Page)
@@ -337,6 +378,34 @@ class PlayTest(AppTest):
             self.assertTrue(self.app.play_scraped(item, {"season": 1, "episode": 1})["superseded"])
         self.assertEqual(play.call_count, 1)
 
+    def test_you_are_told_when_another_site_plays_it(self):
+        item = self.app.store.add(series(title="FLCL"))
+        sites = [dict(SITE, id=n, name=n) for n in ("AniZone", "AnikotoTV")]
+        video = {"url": "https://cdn.test/v.m3u8", "referer": "", "headers": {}, "page": "p", "entry": {"url": "e"},
+                 "stream": {"id": "a", "label": "HD-1", "kind": "sub"}}
+        session = mock.Mock(ended=False)
+
+        def played(error, site="AniZone"):
+            self.app._online_found.clear()
+
+            def resolve(s, *a, **k):
+                if s["name"] == "AniZone" and error:
+                    raise error
+                return dict(video)
+            with mock.patch.object(self.app, "_video_sites", return_value=sites), mock.patch.object(self.app.scraper, "resolve", side_effect=resolve), \
+                    mock.patch.object(player, "find_mpv", return_value="mpv"), mock.patch.object(self.app, "_session", return_value=session), \
+                    mock.patch.object(self.app.player, "play"), mock.patch.object(self.app, "_web_started", return_value=(True, "")), \
+                    mock.patch.object(self.app, "_online_extras"), mock.patch.object(self.app, "_link_around"), \
+                    mock.patch.object(self.app, "title_check", return_value=None):
+                return self.app.play_scraped(item, {"season": 1, "episode": 1, "site": site})
+        got = played(scrape.ScrapeError("nothing that looks like it", missing="title"))
+        self.assertEqual((got["site"], got["instead"]), ("AnikotoTV", "AniZone doesn't have FLCL - playing it from AnikotoTV instead"))
+        self.assertIn("doesn't have FLCL", str(session.send.call_args_list))          # (in the player too)
+        self.assertIn("doesn't have this episode", played(scrape.ScrapeError("x", missing="episode"))["instead"])
+        self.assertIn("couldn't play it just now", played(scrape.ScrapeError("timed out"))["instead"])
+        self.assertEqual(played(None)["instead"], "")
+        self.assertEqual(played(scrape.ScrapeError("x", missing="title"), site="AnikotoTV")["instead"], "")     # (the one chosen has it)
+
     def test_a_dub_chosen_before_that_isnt_out_plays_the_sub(self):
         from watchlist.server import OnlineError
         item, asked = self.app.store.add(series()), []
@@ -369,6 +438,27 @@ class PlayTest(AppTest):
 # ---- your list and files
 
 class ListTest(AppTest):
+    def test_a_cover_that_cant_be_reached_has_another(self):
+        """MyAnimeList's picture server can't be reached from some networks: AniList's cover, asked for once."""
+        mal = "https://cdn.myanimelist.net/images/anime/%s.jpg"
+        self.app.store.add(series(source_id="227", title="FLCL", poster=mal % "1/2l"))
+        metadata.MAL._picture({"id": 5, "main_picture": {"large": mal % "3/4l"}})           # (a search result, not in the list)
+        asked = []
+
+        def anilist(ids):
+            asked.append(set(ids))
+            return {"227": "https://s4.anilist.co/flcl.jpg", "5": ""}
+        urls = [mal % "1/2l", mal % "3/4l", mal % "9/9l", "https://evil.test/x.jpg", 7]
+        with mock.patch.object(metadata, "anilist_covers", side_effect=anilist):
+            for _ in range(2):
+                self.assertEqual(self.app.covers(urls), {"covers": {mal % "1/2l": "https://s4.anilist.co/flcl.jpg"}})
+        self.assertEqual(asked, [{"227", "5"}])
+        with mock.patch.object(metadata, "anilist_covers", return_value={}):                 # (AniList not reached: nothing kept)
+            self.app.store.add(series(source_id="6", title="Trigun", poster=mal % "6/6l"))
+            self.assertEqual(self.app.covers([mal % "6/6l"]), {"covers": {}})
+        with mock.patch.object(metadata, "anilist_covers", return_value={"6": "https://s4.anilist.co/t.jpg"}):
+            self.assertEqual(len(self.app.covers([mal % "6/6l"])["covers"]), 1)
+
     def test_a_place_saved_here_before_the_other_computers_isnt_lost(self):
         shared = self.dir / "cloud" / "watchlist.json"
         shared.parent.mkdir()

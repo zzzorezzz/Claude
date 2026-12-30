@@ -141,12 +141,12 @@ async function copyText(text) {
   return ok;
 }
 
-function toast(message, kind = '') {
+function toast(message, kind = '', ms = 0) {
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = message;
   $('#toasts').append(el);
-  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 200); }, kind === 'error' ? 6000 : 3500);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 200); }, ms || (kind === 'error' ? 6000 : 3500));
 }
 const fail = (e) => { if (!e?.shown) toast(e.message || String(e), 'error'); };
 
@@ -339,12 +339,53 @@ window.addEventListener('focus', checkForChanges);
 // the last time in MyAnimeList's other size; only then does the title text
 // behind it show instead.
 const IMG_RETRIES = [900, 2500, 6000];
+// MyAnimeList's picture server can't be reached from some networks at all: asking it again is no
+// use. AniList's cover of the same title takes its place, asked for once for the whole page.
+const covers = { got: new Map(), want: new Map(), timer: 0 };
+function otherCover(src) {
+  if (covers.got.has(src)) return Promise.resolve(covers.got.get(src));
+  return new Promise((done) => {
+    covers.want.set(src, [...(covers.want.get(src) || []), done]);
+    if (!covers.timer) covers.timer = setTimeout(async () => {
+      const want = covers.want;
+      covers.want = new Map();
+      covers.timer = 0;
+      let got = {};
+      try { got = (await api('POST', '/api/covers', { urls: [...want.keys()] })).covers; } catch { /* asked for again the next time */ }
+      for (const [url, waiting] of want) {
+        if (got[url]) covers.got.set(url, got[url]);
+        waiting.forEach((d) => d(got[url] || ''));
+      }
+    }, 80);
+  });
+}
+// A picture given up on is tried again when the network's back, or when you come back to the app.
+function retryPictures() {
+  document.querySelectorAll('img.broken').forEach((img) => {
+    if (!img.dataset.src0 || Date.now() - Number(img.dataset.gaveUp || 0) < 30000) return;
+    img.classList.remove('broken');
+    img.classList.add('retrying');
+    delete img.dataset.tries;
+    delete img.dataset.other;
+    img.src = img.dataset.src0;
+  });
+}
+addEventListener('online', retryPictures);
+addEventListener('focus', retryPictures);
+setInterval(() => { if (!document.hidden) retryPictures(); }, 120000);
 document.addEventListener('error', (e) => {
   const img = e.target;
   if (img.tagName !== 'IMG') return;
   const src = img.dataset.src0 || img.getAttribute('src');
   const tries = Number(img.dataset.tries || 0);
-  if (!src || tries >= IMG_RETRIES.length) { img.classList.remove('retrying'); img.classList.add('broken'); return; }
+  if (src && !img.dataset.other && /myanimelist\.net\//.test(src)) {
+    img.dataset.src0 = src;
+    img.dataset.other = '1';
+    img.classList.add('retrying');
+    otherCover(src).then((url) => { if (url) img.src = url; else img.dispatchEvent(new Event('error')); });
+    return;
+  }
+  if (!src || tries >= IMG_RETRIES.length) { img.dataset.gaveUp = Date.now(); img.classList.remove('retrying'); img.classList.add('broken'); return; }
   img.dataset.src0 = src;
   img.dataset.tries = String(tries + 1);
   img.classList.add('retrying');            // no broken-picture icon while it waits
@@ -506,7 +547,8 @@ const viewTarget = { set innerHTML(html) { setView($('#view'), html); } };
 function render() {
   const r = route();
   $$('.nav-links a, #tabbar a').forEach((a) => a.classList.toggle('active',
-    (a.dataset.route === r.name || (a.dataset.route === 'collections' && r.name === 'watched')) && !S.query));
+    // (the phone's bar has no Watched: it's a part of Collections there)
+    (a.dataset.route === r.name || (a.dataset.route === 'collections' && r.name === 'watched' && !!a.closest('#tabbar'))) && !S.query));
   renderNavButtons();
   const view = viewTarget;
   if (S.query.trim()) renderSearch(view);
@@ -5654,7 +5696,7 @@ async function playScraped(wrap, opts = {}) {
   if (res.player === 'android') phone()?.play(JSON.stringify(res));
   if (res.player === 'web') openWebPlayer(res);
   closeModal(wrap);
-  toast(res.player === 'browser' ? `Opened ${what} from ${res.site}` : `Playing ${what} from ${res.site}`);
+  toast(res.instead || (res.player === 'browser' ? `Opened ${what} from ${res.site}` : `Playing ${what} from ${res.site}`), '', res.instead ? 9000 : 0);
   if (res.check) titleCheck(item, res.check, wrap.st.ep);
   reload();
 }

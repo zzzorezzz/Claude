@@ -1354,6 +1354,9 @@ def catch_video(url, timeout=30, click=None):
                 if failed_page(opts, videos()):
                     win.load_url(url)
                     deadline = time.time() + timeout
+                if press_again(click, opts, videos()):
+                    win.load_url(url)
+                    deadline = time.time() + timeout
                 if came_to_nothing(opts, videos(), deadline - timeout, quick):
                     break
                 if quick and no_such_button(opts, videos(), deadline - timeout):
@@ -1392,7 +1395,8 @@ def catch_video(url, timeout=30, click=None):
             return {"url": best[0], "headers": best[1], "subs": list(opts.get("subs") or []), "videos": [f[0] for f in found],
                     "pictures": [p for p in opts.get("pictures") or [] if p not in {f[0] for f in found}],
                     "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where"),
-                    "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at"))}
+                    "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at")),
+                    "old_list": list_is_old(opts)}
         finally:
             _close(win)
 
@@ -1408,6 +1412,24 @@ def failed_page(opts, found):
     opts["reloads"] = opts.get("reloads", 0) + 1
     for k in ("where", "failed_at", "no_click"):         # (nothing to press on an error page says nothing of the site)
         opts.pop(k, None)
+    return True
+
+
+def list_is_old(opts):
+    """The page told its servers before Sub / Dub was pressed, and not since (Miruro's list still says
+    "dub" while its sub plays): what was pressed is what plays, whatever that list has marked."""
+    return bool(opts.get("clicked_at")) and opts.get("servers_at", 0) < opts["clicked_at"] + 0.3
+
+
+def press_again(click, opts, found):
+    """Sub or Dub was pressed and no video came in 10 seconds: the player got stuck, the page is
+    opened again and it's pressed once more (once)."""
+    if not click or click.get("quick") or found or (click.get("label") or "").lower() not in ("sub", "dub") \
+            or opts.get("pressed_twice") or not opts.get("clicked_at") or time.time() < opts["clicked_at"] + 10:
+        return False
+    for k in ("clicked_at", "no_click", "where"):
+        opts.pop(k, None)
+    opts["pressed_twice"] = True
     return True
 
 

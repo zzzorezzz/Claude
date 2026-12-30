@@ -60,12 +60,14 @@ VIDEO_FOR = 3 * 3600   # a video's address is reused this long (found again if t
 
 
 class ScrapeError(Exception):
-    """Nothing playable was found. `page`: the page to open in a browser instead, if any."""
+    """Nothing playable was found. `page`: the page to open in a browser instead, if any.
+    `missing`: the site answered and hasn't got it ("title" or "episode")."""
 
-    def __init__(self, message, page="", choices=None):
+    def __init__(self, message, page="", choices=None, missing=""):
         super().__init__(message)
         self.page = page
         self.choices = choices or []
+        self.missing = missing
 
 
 # ---- Settings
@@ -2709,11 +2711,12 @@ class Scraper:
         if not ranked or ranked[0]["score"] < 40:
             self._remember(item["id"], site, others=others)
             raise ScrapeError(f"{site['name']} has nothing that looks like {item['title']}"
-                              + (f" (closest: {ranked[0]['name']})" if ranked else ""), choices=others)
+                              + (f" (closest: {ranked[0]['name']})" if ranked else ""), choices=others,
+                              missing="title" if ranked else "")
         ranked, by_id = self._by_ids(item, ranked, by_id)
         if not ranked:
             self._remember(item["id"], site, others=others)
-            raise ScrapeError(f"{site['name']} has nothing that's {item['title']} (its pages are other titles')", choices=others)
+            raise ScrapeError(f"{site['name']} has nothing that's {item['title']} (its pages are other titles')", choices=others, missing="title")
         if ranked[0]["score"] < MATCH_TO_PLAY and not by_id:
             self._remember(item["id"], site, others=others)
             raise ScrapeError(f"is one of these on {site['name']} {item['title']}?", choices=others)
@@ -3081,7 +3084,7 @@ class Scraper:
                     break
         if not url:
             raise ScrapeError(f"episode {episode} wasn't found on {site['name']}'s page for {entry['name']}"
-                              + (f" (it lists {len(eps)} episodes)" if eps else ""), page=final)
+                              + (f" (it lists {len(eps)} episodes)" if eps else ""), page=final, missing="episode" if eps else "")
         if not getattr(self._here, "unsure", False):
             # (added to what's there now: another episode's may have been found meanwhile)
             now = dict((self.remembered(item["id"], site) or {}).get("episodes") or {}) if cached else {}
@@ -3403,6 +3406,28 @@ class Scraper:
                 switch = None
                 if not last.get("gave_up") or not last.get("servers"):
                     got = self._catch_stream(auto_url, None)
+            version = ""                     # (what plays, when the page's list doesn't say it)
+            if got and auto_url == page_url and got.get("servers"):
+                playing = clicked_streams(got["servers"])[1]
+                other = bool(playing and playing["kind"] in ("sub", "dub") and playing["kind"] != want)
+                last = getattr(self._here, "last_catch", None) or {}
+                if other and last.get("pressed") and last.get("old_list"):
+                    version = want           # (its Sub was pressed after that list: that's what plays)
+                elif other:
+                    # The page plays the version it remembers (Dub, after a dub was played): opened
+                    # without what it remembers - or that version's servers pressed, when it has some.
+                    self._note(f"  ...but that's its {playing['kind']}: opening it again without what the site remembers")
+                    anew = self._catch_stream(auto_url, None, clean=True)
+                    now = clicked_streams((anew or {}).get("servers") or [])[1]
+                    if anew and not (now and now["kind"] in ("sub", "dub") and now["kind"] != want):
+                        got = anew
+                    elif any(x.get("kind") == want for x in got["servers"]):
+                        self._here.missed_servers, got = got["servers"], None
+            if got and skip and auto_url == page_url:
+                # (the server it starts with didn't play a moment ago: its others, not that one again)
+                rest, playing = clicked_streams(got.get("servers") or [])
+                if playing and playing["id"] in skip and any(x["kind"] == playing["kind"] and x["id"] not in skip for x in rest):
+                    self._here.missed_servers, got = got["servers"], None
             auto_missed = not got and switch is None and auto_url == page_url
             listed = [] if got else getattr(self._here, "missed_servers", [])
             if got:
@@ -3412,6 +3437,9 @@ class Scraper:
                     out["stream"] = {"id": f"lang:{want}", "label": want.title(), "kind": want}
                 if got.get("servers"):
                     out["streams"], playing = clicked_streams(got["servers"])
+                    if version:
+                        playing = {"id": f"switch:{version}", "label": version.title(), "kind": version}
+                        out["streams"].insert(0, playing)
                     out["stream"] = out["stream"] or playing
                 out["qualities"] = got["qualities"] if "qualities" in got else [
                     {k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
@@ -3606,7 +3634,7 @@ class Scraper:
                 hit = files[0]
             if hit is None:
                 raise ScrapeError(f"episode {episode} wasn't found on {site['name']} for {entry['name']}"
-                                  + f" (it lists {len(files)} episodes)", page=entry["url"])
+                                  + f" (it lists {len(files)} episodes)", page=entry["url"], missing="episode")
             url = hit["url"]
         cached = dict(cached)
         cached[key] = url
@@ -3678,8 +3706,9 @@ class Scraper:
         kinds = {x["kind"] for x in streams(parse(text, final))}
         return {"sub", "dub"} <= kinds
 
-    def _catch_stream(self, page_url, x):
-        """The video a hidden window's player requests, or None."""
+    def _catch_stream(self, page_url, x, clean=False):
+        """The video a hidden window's player requests, or None. `clean`: the page opened without
+        what the site remembers (the version or episode played there last)."""
         if not self._catcher():
             return None
         choosing = f" and choosing {x['label']}" if x else ""
@@ -3698,7 +3727,7 @@ class Scraper:
         want = getattr(self._here, "episode", None) or (None, None, None)
         taken = getattr(self._here, "taken", None) or ()
         asked = episode_in(target)
-        for clean in (False, True):
+        for clean in ((True,) if clean else (False, True)):
             webtools.unwanted(lambda video, referer: video in taken or other_episode(referer, *want))
             webtools.clean_next(clean)
             try:
