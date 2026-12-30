@@ -110,7 +110,7 @@ if (REMOTE) {
 
 // ---- on the phone: the bottom bar (below 700px wide) - Home, Lists, Find, Party, Settings
 
-const LIST_ROUTES = ['tv', 'anime', 'movie', 'collections', 'collection', 'watched'];
+const LIST_ROUTES = ['tv', 'anime', 'movie', 'collections', 'collection', 'favourites', 'watched'];
 function phoneTabs() {
   const bar = document.getElementById('tabbar');
   if (!bar) return;
@@ -156,7 +156,7 @@ function openListsSheet(anchor) {
   closeMenu();
   const menu = document.createElement('div');
   menu.className = 'menu ctx sheet-menu';
-  menu.innerHTML = [['#/tv', 'TV Shows'], ['#/anime', 'Anime'], ['#/movie', 'Movies'], ['#/collections', 'Collections'], ['#/watched', 'Watched']]
+  menu.innerHTML = [['#/tv', 'TV Shows'], ['#/anime', 'Anime'], ['#/movie', 'Movies'], ['#/collections', 'Collections'], ['#/favourites', 'Favourites'], ['#/watched', 'Watched']]
     .map(([h, l]) => `<button data-go="${h}">${l}</button>`).join('');
   menu.addEventListener('click', (e) => {
     const go = e.target.closest('[data-go]')?.dataset.go;

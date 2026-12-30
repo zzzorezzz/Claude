@@ -517,7 +517,7 @@ img.retrying { visibility: hidden; }
 @keyframes vt-in { from { opacity: 0; transform: translateY(6px); } }
 
 /* Dialogs spring open over a blurred background. */
-#modal-root .overlay { backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+:is(#modal-root, #modal-out) .overlay { backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 .modal { animation: spring .38s cubic-bezier(.18,1.25,.4,1) both; }
 @keyframes spring { from { opacity: 0; transform: translateY(18px) scale(.95); } }
 .toast { animation: toast-in .32s cubic-bezier(.18,1.25,.4,1) both; }
@@ -936,7 +936,7 @@ img.retrying { visibility: hidden; }
 .btn:active:not([disabled]) { transform: scale(.97); }
 .btn-red:hover { box-shadow: 0 6px 20px rgba(229, 9, 20, .35); }
 .input, .select { border-radius: var(--radius-sm); transition: border-color .2s, background .2s; }
-#modal-root .overlay { background: rgba(0, 0, 0, .6); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+:is(#modal-root, #modal-out) .overlay { background: rgba(0, 0, 0, .6); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .modal { border-radius: 14px; border: 1px solid rgba(255, 255, 255, .06); }
 .modal h2 svg { width: 24px; height: 24px; vertical-align: -4px; margin-right: 4px; }
 .modal-close { transition: background .2s, transform .2s var(--ease); }
@@ -1170,7 +1170,7 @@ body {
 .tile-add:hover { border-color: var(--accent); color: #fff; background: rgba(var(--accent-rgb), .08); }
 
 /* Dialogs: glass. */
-#modal-root .overlay { background: rgba(6, 8, 16, .62); }
+:is(#modal-root, #modal-out) .overlay { background: rgba(6, 8, 16, .62); }
 .modal { background: linear-gradient(180deg, color-mix(in srgb, var(--panel-2) 97%, transparent), color-mix(in srgb, var(--panel) 98%, transparent)); border: 1px solid var(--edge);
   border-radius: 22px; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); }
 .tm-hero { background: #0b0d18; }
@@ -1451,7 +1451,7 @@ body.android #party-dock.collapsed { left: auto; }
   .row { margin-bottom: 22px; }
   .row-track { grid-auto-columns: 112px; gap: 8px; }
   /* Dialogs fill the screen. */
-  #modal-root .overlay { padding: 0; align-items: stretch; }
+  :is(#modal-root, #modal-out) .overlay { padding: 0; align-items: stretch; }
   .modal { width: 100% !important; min-height: 100%; border-radius: 0 !important; margin: 0; border: 0; }
   .modal-pad { padding: 22px 16px 28px; }
   .modal h2 { font-size: 21px; padding-right: 44px; }
@@ -1586,7 +1586,7 @@ body.android #guide { left: 10px; right: 10px; width: auto; bottom: 76px; }
 #guide.min > :not(.guide-step):not(h3):not(.guide-x):not(.guide-min) { display: none; }
 #guide.min h3 { margin: 2px 60px 0 0; font-size: 15px; }
 /* While the guide is open beside them, windows (Settings…) sit to its right on a wide screen. */
-@media (min-width: 980px) { body.guide-open #modal-root .overlay { padding-left: 440px; } }
+@media (min-width: 980px) { body.guide-open :is(#modal-root, #modal-out) .overlay { padding-left: 440px; } }
 
 /* ---------- a video site's step-by-step test ---------- */
 .site-test-modal { width: min(720px, 100%); }
@@ -1791,7 +1791,7 @@ body.pick-window #nav, body.pick-window #view, body.pick-window #party-dock { di
 
 /* ---------- On a phone over the network (Use on your phone): the bar, touch, sheets ---------- */
 body.remote .desktop-only { display: none !important; }
-.ep-more { display: none; }
+.ep-more { display: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 50%; background: rgba(140, 150, 190, .16); color: inherit; font-size: 1rem; line-height: 1; cursor: pointer; }
 .ep-more:focus-visible, .ep:focus-within .ep-more { display: inline-grid; place-items: center; }
 body.touch .ep-more { display: inline-grid; place-items: center; width: 44px; height: 44px; margin: -8px -8px -8px 0;
   border: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 22px; line-height: 1; }
@@ -1816,7 +1816,7 @@ body.touch .card .card-buttons { opacity: 1; }
   body.remote #sel-bar, body.remote #guide { bottom: calc(76px + env(safe-area-inset-bottom)); }
   body.remote .nav { padding-top: env(safe-area-inset-top); height: calc(56px + env(safe-area-inset-top)); }
   /* Dialogs come up from the bottom (a title's page stays full screen). */
-  body.remote #modal-root .overlay { align-items: flex-end; }
+  body.remote :is(#modal-root, #modal-out) .overlay { align-items: flex-end; }
   body.remote .modal:not(.title-modal) { min-height: 0; max-height: calc(100vh - 24px - env(safe-area-inset-top)); overflow: auto;
     border-radius: 18px 18px 0 0 !important; padding-bottom: env(safe-area-inset-bottom); animation: sheet-up .22s ease-out; }
   body.remote .modal.title-modal { padding-bottom: env(safe-area-inset-bottom); }
@@ -1919,7 +1919,7 @@ body.wp-open { overflow: hidden; }
   /* A window scrolls from its top (a tall one never has its top out of reach), opens without a
      zoom (which would make its close button move with the page), and its close button stays
      where your thumb finds it: top right, out of the status bar's way, always on top. */
-  #modal-root .overlay { align-items: flex-start; }
+  :is(#modal-root, #modal-out) .overlay { align-items: flex-start; }
   .modal { animation: fade .18s ease !important; transform: none !important; }
   .modal.title-modal { margin: 0 !important; }
   .modal-close { position: fixed !important; top: calc(env(safe-area-inset-top) + 10px); right: calc(env(safe-area-inset-right) + 10px);
@@ -1938,7 +1938,7 @@ body.wp-open { overflow: hidden; }
   /* A phone over the network: the bar at the bottom stays above what's open (tap a section to
      go there from anywhere); windows end above it, small ones as a sheet from the bottom. */
   body.remote .tabbar { z-index: 120; }
-  body.remote #modal-root .overlay { bottom: calc(58px + env(safe-area-inset-bottom)); }
+  body.remote :is(#modal-root, #modal-out) .overlay { bottom: calc(58px + env(safe-area-inset-bottom)); }
   body.remote .modal:not(.title-modal) { margin: auto 0 0 !important; max-height: none; border-radius: 18px 18px 0 0 !important;
     padding-bottom: 0; }
   body.remote .modal:not(.title-modal) .modal-pad { padding-top: 22px; }
@@ -1946,7 +1946,7 @@ body.wp-open { overflow: hidden; }
   body.remote .set-save { margin-bottom: -28px; padding-bottom: 12px; }
   body.remote .modal.title-modal { min-height: 100%; }
 }
-@media (max-width: 700px) { body.remote #modal-root .overlay { align-items: flex-start; } }
+@media (max-width: 700px) { body.remote :is(#modal-root, #modal-out) .overlay { align-items: flex-start; } }
 @media (max-width: 700px) {
   /* A title's page on a phone: its picture a band at the top, its name and buttons below it in
      the page (never pushed up out of reach, however many buttons). */
@@ -1969,7 +1969,7 @@ body.wp-open { overflow: hidden; }
 @media (max-width: 700px) {
   /* The phone app too: its bar at the bottom stays above what's open (a section from anywhere). */
   body.android .tabbar { z-index: 120; }
-  body.android #modal-root .overlay { bottom: calc(58px + env(safe-area-inset-bottom)); }
+  body.android :is(#modal-root, #modal-out) .overlay { bottom: calc(58px + env(safe-area-inset-bottom)); }
   body.android .modal.title-modal { min-height: 100%; }
   body.android .set-save { margin-bottom: -28px; padding-bottom: 12px; }
   /* The phone's player: its close button easy to see. */
@@ -1986,7 +1986,7 @@ body.wp-open { overflow: hidden; }
 .saved-bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
 .saved-btns { display: flex; gap: 6px; flex-shrink: 0; }
 /* (over the phone's player too, when opened from its menu) */
-body.wp-open #modal-root .overlay { z-index: 2600; }
+body.wp-open :is(#modal-root, #modal-out) .overlay { z-index: 2600; }
 body.wp-open #toasts { z-index: 2700; }
 @media (max-width: 700px) { body.remote #btn-saved { display: none; } }
 /* The home page's button for what's downloaded to this phone or tablet. */
@@ -2097,6 +2097,7 @@ body.wp-open #toasts { z-index: 2700; }
 .btn.working, .find-add.working { color: transparent !important; pointer-events: none; opacity: 1 !important; transition: color .15s; }
 .btn.working > *, .find-add.working > * { opacity: 0; transition: opacity .15s; }
 .btn.working::after, .find-add.working::after { content: ""; position: absolute; left: 14%; right: 14%; top: 50%; height: 5px; margin-top: -2.5px; border-radius: 99px;
+  background: linear-gradient(90deg, transparent, var(--bar, #fff) 50%, transparent) 0 0 / 45% 100% no-repeat, rgba(140, 150, 190, .35);
   background: linear-gradient(90deg, transparent, var(--bar, #fff) 50%, transparent) 0 0 / 45% 100% no-repeat, color-mix(in srgb, var(--bar, #fff) 22%, transparent);
   animation: btn-run 1.1s ease-in-out infinite, btn-in .25s var(--spring); }
 .btn-white.working { --bar: #3b3f63; }
@@ -2158,7 +2159,7 @@ body.wp-open #toasts { z-index: 2700; }
 .toast { animation: toast-in .42s var(--spring) both; }
 .toast.out { animation: toast-out .2s ease-in forwards; }
 @keyframes toast-out { to { opacity: 0; transform: translateY(10px) scale(.96); } }
-#modal-root .overlay { animation: fade .2s ease; }
+:is(#modal-root, #modal-out) .overlay { animation: fade .2s ease; }
 .overlay.going { pointer-events: none; animation: overlay-out .18s ease forwards !important; }
 .overlay.going .modal { animation: modal-out .18s ease-in forwards; }
 @keyframes overlay-out { to { opacity: 0; } }
@@ -2183,4 +2184,6 @@ body.wp-open #toasts { z-index: 2700; }
 @media (prefers-reduced-motion: reduce) {
   .boot i, .latest-wait i { animation: none; }
   .btn.working::after, .find-add.working::after { animation: btn-run 2s linear infinite !important; animation-duration: 2s !important; }
+  /* (held down is about time, not motion: how long is still shown) */
+  .btn.hold.holding::before { transition: transform var(--hold, .7s) linear !important; }
 }

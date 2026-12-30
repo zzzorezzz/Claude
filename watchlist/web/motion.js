@@ -17,7 +17,7 @@ function glideAll() {
     const on = box.querySelector(':scope > .on, :scope > .active');
     let pill = box.querySelector(':scope > .glide');
     if (!on || !on.offsetWidth) { if (pill) pill.style.opacity = '0'; continue; }
-    const at = { l: on.offsetLeft, r: box.scrollWidth - on.offsetLeft - on.offsetWidth, t: on.offsetTop, h: on.offsetHeight };
+    const at = { l: on.offsetLeft, r: box.clientWidth - on.offsetLeft - on.offsetWidth, t: on.offsetTop, h: on.offsetHeight };
     const key = box.id || `${box.className.replace('gliding', '').trim()}|${[...box.children].filter((c) => c !== pill).map((c) => c.dataset.v || c.dataset.route || c.textContent.slice(0, 12)).join('|')}`;
     const was = glideWas.get(key);
     if (!pill) {
@@ -51,14 +51,26 @@ document.fonts?.ready.then(glideLater);
 
 const HOLD_MS = 700;
 function holdButton(btn, done) {
-  let timer = 0, held = false;
+  let timer = 0, held = false, byKey = false;
   btn.classList.add('hold');
   btn.style.setProperty('--hold', `${HOLD_MS}ms`);
   const start = () => {
     if (held || btn.disabled) return;
     held = true;
     btn.classList.add('holding');
-    timer = setTimeout(() => { held = false; navigator.vibrate?.(20); btn.classList.add('held'); done(); }, HOLD_MS);
+    timer = setTimeout(() => {
+      held = false;
+      navigator.vibrate?.(20);
+      btn.classList.add('held');
+      if (byKey) {
+        // (the key is still down as the window closes: it isn't a press on what's behind it)
+        const eat = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); if (e.type === 'keyup') off(); } };
+        const off = () => ['keydown', 'keyup', 'keypress'].forEach((t) => document.removeEventListener(t, eat, true));
+        ['keydown', 'keyup', 'keypress'].forEach((t) => document.addEventListener(t, eat, true));
+        setTimeout(off, 5000);
+      }
+      done();
+    }, HOLD_MS);
   };
   const stop = (tell) => {
     if (!held) return;
@@ -67,15 +79,16 @@ function holdButton(btn, done) {
     btn.classList.remove('holding');
     if (tell) { btn.classList.remove('nudge'); void btn.offsetWidth; btn.classList.add('nudge'); }
   };
-  btn.addEventListener('pointerdown', (e) => { if (e.button === 0) { btn.setPointerCapture?.(e.pointerId); start(); } });
+  let virtual = false;                // (TalkBack, VoiceOver: a touch with no finger behind it)
+  btn.addEventListener('pointerdown', (e) => { virtual = e.pointerType !== 'mouse' && !e.pressure && e.width <= 1; byKey = false; if (e.button === 0) { btn.setPointerCapture?.(e.pointerId); start(); } });
   btn.addEventListener('pointerup', () => stop(true));
   btn.addEventListener('pointercancel', () => stop());
   btn.addEventListener('blur', () => stop());
   btn.addEventListener('contextmenu', (e) => e.preventDefault());
-  btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) start(); } });
+  btn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) { byKey = true; start(); } } });
   btn.addEventListener('keyup', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); stop(true); } });
   // (a screen reader's own "press" is one event, with nothing held: it counts)
-  btn.addEventListener('click', (e) => { e.preventDefault(); if (e.detail === 0 && !held && !btn.classList.contains('held')) done(); });
+  btn.addEventListener('click', (e) => { e.preventDefault(); if ((e.detail === 0 || virtual) && !held && !btn.classList.contains('held')) done(); });
 }
 
 /* ---- Button to progress: a button whose request takes a moment is its own loading bar until
@@ -106,7 +119,8 @@ const progressButton = (share, label) => `<span class="btn btn-sm btn-progress" 
 /* ---- Menu from the button: a menu grows out of the spot that was pressed. */
 
 function menuGrowsFrom(menu, x, y) {
-  const r = menu.getBoundingClientRect();
+  // (its place as set: it's drawn small as it starts growing)
+  const r = { left: parseFloat(menu.style.left) || 0, top: parseFloat(menu.style.top) || 0, width: menu.offsetWidth, height: menu.offsetHeight };
   menu.style.transformOrigin = `${Math.max(0, Math.min(r.width, x - r.left))}px ${Math.max(0, Math.min(r.height, y - r.top))}px`;
 }
 function menuGoes(menu) {
@@ -191,8 +205,9 @@ function pullStep() {
   pullDraw();
   pull.frame = requestAnimationFrame(pullStep);
 }
+const ownBounce = /Mac|iPhone|iPad/.test(navigator.platform || '');       // (Apple's scrolling stretches by itself)
 addEventListener('wheel', (e) => {
-  if (e.ctrlKey || still() || !e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  if (ownBounce || e.ctrlKey || still() || !e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
   const overlay = e.target.closest?.('.overlay');
   for (let n = e.target; n && n !== overlay && n !== document.body; n = n.parentElement) {
     if (n.scrollHeight > n.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(n).overflowY)) return;   // (a list in it scrolls)

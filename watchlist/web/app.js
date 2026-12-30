@@ -466,7 +466,7 @@ const hashText = (text) => {
 function setView(view, html) {
   if (view._html === html) return;                  // (nothing changed: nothing moves)
   view._html = html;
-  const rowName = (track) => track.closest('.row')?.querySelector('h2')?.textContent || '';
+  const rowName = (track) => { const h = track.closest('.row')?.querySelector('h2'); return h?.querySelector('a')?.getAttribute('href') || h?.textContent || ''; };
   const scrolled = new Map([...view.querySelectorAll('.row-track')].filter((t) => t.scrollLeft).map((t) => [rowName(t), t.scrollLeft]));
   const active = view.contains(document.activeElement) ? document.activeElement.closest('.card') : null;
   const focused = active && { id: active.dataset.id, row: rowName(active) };
@@ -924,7 +924,9 @@ function dragBegin(x, y) {
   const r = card.getBoundingClientRect();
   drag.dx = drag.start.x - r.left;
   drag.dy = drag.start.y - r.top;
-  drag.grid = card.closest('.grid, .row-track');
+  // (what's in an order of its own - favourites, what you're watching, new episodes - isn't put in yours)
+  drag.grid = route().name === 'favourites' || card.closest('.row-continue, .row-latest') || card.closest('.row')?.querySelector('h2 a[href="#/favourites"]')
+    ? null : card.closest('.grid, .row-track');
   drag.moved = true;
   drag.changed = false;
   const float = card.cloneNode(true);
@@ -1846,13 +1848,16 @@ function closeModal(wrap) {
   if (!wrap || !wrap.isConnected || wrap.gone) return;
   if (wrap.beforeClose && !wrap.beforeClose()) return;       // (it asks first: unsaved changes)
   const had = wrap.contains(document.activeElement);
+  const scrolled = wrap.scrollTop;
   wrap.gone = true;
   wrap.remove();
   if (!still() && !$('iframe, video', wrap)) {
     // (seen leaving; it's closed already)
+    const at = scrolled;
     wrap.classList.add('going');
     wrap.inert = true;
     $('#modal-out').append(wrap);
+    wrap.scrollTop = at;
     setTimeout(() => wrap.remove(), 170);
   }
   sfx('close');
@@ -1895,7 +1900,7 @@ function confirmModal(title, text, ok = 'OK') {
   const gone = /^(delete|remove|end|stop sharing|sign out)\b/i.test(ok);
   return new Promise((resolve) => {
     const wrap = openModal(`<div class="modal-pad"><h2>${esc(title)}</h2><p class="sub">${esc(text)}</p>
-      <div class="btns"><button class="btn ${gone ? '' : 'btn-red'}" data-ok ${gone ? `title="Keep it pressed" aria-label="${esc(ok)}"` : ''}>${gone ? `${ICON.trash} Hold to ${esc(ok[0].toLowerCase() + ok.slice(1))}` : esc(ok)}</button><button class="btn btn-ghost" data-cancel>Cancel</button></div></div>`);
+      <div class="btns"><button class="btn ${gone ? '' : 'btn-red'}" data-ok ${gone ? `title="Keep it pressed" aria-label="${esc(ok)} - press and hold"` : ''}>${gone ? `${ICON.trash} Hold to ${esc(ok[0].toLowerCase() + ok.slice(1))}` : esc(ok)}</button><button class="btn btn-ghost" data-cancel>Cancel</button></div></div>`);
     let done = false;
     wrap.onClose = () => { if (!done) { done = true; resolve(false); } };
     const yes = () => { if (done) return; done = true; resolve(true); setTimeout(() => closeModal(wrap), gone ? 120 : 0); };
@@ -2625,7 +2630,7 @@ async function findAdd(r) {
 $('#view').addEventListener('click', async (e) => {
   if (route().name !== 'find') return;
   const nowKind = e.target.closest('[data-now]')?.dataset.now;
-  if (nowKind && S.find.top.type !== nowKind) { S.find.top.type = nowKind; S.find.top.results = null; }
+  if (nowKind) { Object.assign(S.find.top, { type: nowKind, year: THIS_YEAR, order: 'popular' }); findTopLoad(); return; }
   const segBtn = e.target.closest('[data-seg] button');
   if (segBtn) {
     const which = segBtn.closest('[data-seg]').dataset.seg;
@@ -4311,9 +4316,9 @@ function drawTorrentBox(wrap) {
   if (!box) return;
   const item = findItem(wrap.dataset.itemId);
   const data = wrap.st.torrents;
-  if (!data) { box.innerHTML = '<p class="muted small">Couldn\'t load this title\'s torrents.</p>'; return; }
+  if (!data) { setHTML(box, '<p class="muted small">Couldn\'t load this title\'s torrents.</p>'); return; }
   if (!data.available) {
-    box.innerHTML = `<p class="muted small">${esc(data.error || 'Torrents aren\'t available in this copy of the app.')}</p>`;
+    setHTML(box, `<p class="muted small">${esc(data.error || 'Torrents aren\'t available in this copy of the app.')}</p>`);
     return;
   }
   const mins = Math.round((S.status.torrents?.delete_after || 300) / 60);
@@ -4393,7 +4398,10 @@ async function torrentClick(wrap, item, btn) {
       toast(replace ? 'Torrent replaced - getting its list of files…' : 'Magnet added - getting its list of files…');
       S.status.torrents = { ...(S.status.torrents || {}), count: (S.status.torrents?.count || 0) + 1 };
       renderNavButtons();
+      input.value = '';                              // (added: not kept as one still being typed)
+      const words = replace ? 'Replace' : wrap.st.torrents?.torrents?.length ? '+ Add another' : 'Add';
       await loadLocal(wrap);
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = words; }
     } else if (t === 'tor-keep') {
       await api('POST', `/api/items/${item.id}/torrent-keep`, { keep: btn.checked });
       await loadLocal(wrap);

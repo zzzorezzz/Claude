@@ -124,6 +124,7 @@ async function wpLoad(index, at = 0, { paused = false, reload = false, convert =
   s.media = null;                                    // (no position told for it until it's open)
   s.pendingSeek = null;
   s.seekSeq = (s.seekSeq || 0) + 1;
+  s.asked = (s.asked || 0) + 1;
   s.upnextShown = false;
   wpQ('.wp-upnext').dataset.cancel = '';             // (Cancel was for the episode before)
   wpQ('.wp-upnext').classList.add('hidden');
@@ -297,7 +298,8 @@ async function wpSeek(t) {
   t = Math.max(0, Math.min(t, (wpTotal() || t) - 1));
   const rel = t - s.offset;
   const media = s.media;
-  const seq = s.seekSeq = (s.seekSeq || 0) + 1;        // (one still waiting to get somewhere is called off)
+  s.seekSeq = (s.seekSeq || 0) + 1;                    // (one still waiting to get somewhere is called off)
+  const asked = s.asked = (s.asked || 0) + 1;
   if (s.pendingSeek != null) { s.pendingSeek = null; wpLoading(false); }
   if (rel >= 0 && rel <= wpSeekableEnd() + 2) { wpV().currentTime = rel; wpReport(true); return; }
   if (s.media.how === 'site' || s.media.how === 'direct') { wpV().currentTime = Math.max(0, rel); return; }
@@ -306,11 +308,18 @@ async function wpSeek(t) {
   wpLoading('Getting there…');
   let r;
   try { r = await api('POST', `/api/web/${s.sid}/seek`, { t, caps: wpCaps(), quality: s.quality || undefined, burn: s.burn ?? undefined }); } catch (err) {
-    if (WP.s !== s || s.media !== media || s.seekSeq !== seq) return;
+    if (WP.s !== s || s.media !== media || s.asked !== asked) return;
     s.pendingSeek = null; wpError(err.message, true); return;
   }
-  if (WP.s !== s || s.media !== media || (s.seekSeq !== seq && !r.restart)) return;
-  if (r.restart) { wpAttach(r, s.pendingSeek ?? t, wpV().paused); return; }
+  const newest = s.asked === asked;
+  if (WP.s !== s || (s.media !== media && !(newest && r.restart)) || (!newest && !r.restart)) return;
+  if (r.restart) {
+    // (seeked again while the PC started it over: that place, not the one asked for first)
+    const to = newest ? t : s.pendingSeek ?? wpNow();
+    await wpAttach(r, to, wpV().paused);
+    if (WP.s === s && to < (r.offset || 0)) wpSeek(to);
+    return;
+  }
   if (await wpSeekRel(rel)) s.pendingSeek = null;
 }
 

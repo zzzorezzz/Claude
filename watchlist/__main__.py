@@ -90,7 +90,7 @@ def _self_test(path):
     """Used by the Windows and Mac builds to check everything made it into the app."""
     from .server import WEB_DIR
     report = {"frozen": bool(getattr(sys, "frozen", False)),
-              "web_files": all((WEB_DIR / f).is_file() for f in ("index.html", "app.js", "style.css"))}
+              "web_files": all((WEB_DIR / f).is_file() for f in ("index.html", "app.js", "motion.js", "style.css"))}
     # The built-in player's modern controls (uosc), fetched by the build.
     from .player import UI_DIR
     report["player_ui"] = all((UI_DIR / f).is_file() for f in
