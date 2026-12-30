@@ -13,12 +13,13 @@ import socket
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from watchlist import config, hlsfix, party, player, remote, scrape, subfinder, torrents, webplay, webtools
+from watchlist import cdp, config, hlsfix, party, player, remote, scrape, subfinder, torrents, webplay, webtools
 from watchlist.server import App, make_server, num, remote_listener
 from watchlist.store import Busy, Store, new_item
 from tests.fake_syncplay import FakeSyncplayServer
@@ -171,6 +172,9 @@ class FinderTest(unittest.TestCase):
         self.assertFalse(webtools.stopped())
         run()
         self.assertEqual((seen, webtools.stopped()), ([True], False))
+        # (one look-up inside another: called off still, once the inner one is done)
+        webtools.carried(lambda: (webtools.carried(lambda: None)(), seen.append(webtools.stopped())), stop)()
+        self.assertEqual(seen, [True, True])
 
     def test_no_sub_button_and_a_video_already_there_is_that_video(self):
         now = time.time()
@@ -197,6 +201,63 @@ class FinderTest(unittest.TestCase):
                 except scrape.ScrapeError:
                     pass
             self.assertEqual([a for a in asked[:2] if a in ("Sub", None)], ["Sub", None][:opens], servers)
+
+    def test_a_page_whose_connection_drops_is_opened_again_at_once(self):
+        def opened(answers):
+            page = cdp._Page.__new__(cdp._Page)
+            page.session, page.loaded, asked = "s", threading.Event(), []
+            page.b = types.SimpleNamespace(call=lambda method, params, session: asked.append(params["url"]) or answers[len(asked) - 1])
+            with mock.patch.object(cdp.time, "sleep"):
+                page.go("https://s.test/1")
+            return len(asked)
+        dropped = {"errorText": "net::ERR_QUIC_PROTOCOL_ERROR"}
+        self.assertEqual(opened([{}]), 1)
+        self.assertEqual(opened([dropped, {}]), 2)
+        self.assertEqual(opened([dropped] * 3), 3)
+        self.assertEqual(opened([{"errorText": "net::ERR_ABORTED"}]), 1)       # (a download: not a failure)
+
+    def test_a_title_page_that_couldnt_be_opened_isnt_kept_as_having_no_episodes(self):
+        raw = "<html><body>" + "<p>Episode list loading</p>" * 40 + "</body></html>"
+        full = "<html><body>" + "".join(f'<a href="/anime/x/{n}">Episode {n}</a>' for n in range(1, 13)) + "</body></html>"
+        error = ("<html></html>", "chrome-error://chromewebdata/")
+        site = {"id": "s1", "name": "S", "url": "https://s.test"}
+        item = {"id": "i1", "type": "anime", "title": "X", "source": "mal", "format": "series"}
+        entry = {"url": "https://s.test/anime/x", "name": "X", "score": 100}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(scrape.time, "sleep"), \
+                mock.patch.object(scrape, "fetch", lambda url, **k: (raw, url)):
+            for pages, found in (([error, error, (full, entry["url"])], 12), ([error] * 3, 0)):
+                scraper = scrape.Scraper(Path(tmp) / f"{found}.json")
+                answers = list(pages)
+                scraper.render = lambda url, **k: answers.pop(0)
+                scraper._begin("i1", site)
+                self.assertEqual(len(scraper._episode_index(site, item, entry, None)["eps"]), found)
+            self.assertTrue(scraper._here.unsure)
+            answers = [(full, entry["url"])]                          # (nothing kept: read again, and there)
+            self.assertEqual(len(scraper._episode_index(site, item, entry, None)["eps"]), 12)
+
+    def test_the_browsers_own_error_page_is_opened_again(self):
+        self.assertLess(webtools.CLICK_JS.index("location.protocol"), webtools.CLICK_JS.index("nothing-to-click"))
+        error = {"where": {"href": "chrome-error://chromewebdata/", "marked": 0}, "no_click": True}
+        self.assertFalse(webtools.failed_page(error, []))             # (it may try again by itself, a moment)
+        error["failed_at"] = time.time() - 2
+        self.assertTrue(webtools.failed_page(error, []))
+        self.assertEqual(error, {"reloads": 1})                       # (its "no Sub here" isn't the site's)
+        for _ in range(2):
+            error.update(where={"href": "chrome-error://chromewebdata/"}, failed_at=time.time() - 2)
+            again = webtools.failed_page(error, [])
+        self.assertFalse(again)                                       # (twice, then it's the site)
+        self.assertFalse(webtools.came_to_nothing(error, [], time.time() - 9))
+        error["failed_at"] = time.time() - 6
+        self.assertTrue(webtools.came_to_nothing(error, [], time.time() - 9))
+        self.assertFalse(webtools.failed_page({"where": {"href": "https://s.test/1"}, "failed_at": 1}, []))
+        now = time.time()
+        self.assertTrue(webtools.came_to_nothing({"gave_up": True}, [], now - 16))
+        self.assertTrue(webtools.came_to_nothing({"clicked_at": now - 9}, [], now - 11, True))       # (Sub pressed, nothing since)
+        self.assertFalse(webtools.came_to_nothing({"clicked_at": now - 4}, [], now - 11, True))
+        self.assertFalse(webtools.came_to_nothing({"clicked_at": now - 9}, [], now - 11))              # (a server you chose: longer)
+        for opts, found, since in (({}, [], 16), ({"gave_up": True}, [("v", {}, now)], 16), ({"gave_up": True}, [], 9),
+                                   ({"gave_up": True, "servers": {"x": 1}}, [], 16)):
+            self.assertFalse(webtools.came_to_nothing(opts, found, now - since))
 
     def test_a_connection_cut_half_way_is_the_sites_trouble(self):
         r = mock.MagicMock()

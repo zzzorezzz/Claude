@@ -522,7 +522,15 @@ class _Page:
                 pass
 
     def go(self, url):
-        self.b.call("Page.navigate", {"url": url}, self.session)
+        """Opened - once or twice more when the connection dropped (quickly: a site that takes
+        long to say no is down), as you'd press Reload."""
+        for again in (True, True, False):
+            start = time.time()
+            wrong = self.b.call("Page.navigate", {"url": url}, self.session).get("errorText") or ""
+            if not wrong or "ERR_ABORTED" in wrong or not again or time.time() - start > 6:
+                return
+            time.sleep(0.7)
+            self.loaded.clear()                # (its error page's own)
 
     def run(self, js):
         got = self.b.call("Runtime.evaluate", {"expression": js, "returnByValue": True, "awaitPromise": False}, self.session)
@@ -644,6 +652,11 @@ def catch_video(url, timeout=30, click=None, open_page=None):
             while time.time() < deadline:
                 if webtools.stopped():
                     return None
+                if webtools.failed_page(opts, videos()):
+                    page.go(url)
+                    deadline = time.time() + timeout
+                if webtools.came_to_nothing(opts, videos(), deadline - timeout, quick):
+                    break
                 if quick and webtools.no_such_button(opts, videos(), deadline - timeout):
                     # (no Sub to press here: what this page plays by itself, then - without opening it again)
                     quick, click = False, None

@@ -2501,6 +2501,11 @@ class Scraper:
             again = self._renderer()(url)
             if again and not _browser_error(again[1]) and (_browser_error(got[1]) or enough(parse(again[0], again[1]))):
                 got = again
+        if got and _browser_error(got[1]) and text:
+            # (the site answers - its page was read just now: it's the browser's connection, once more)
+            time.sleep(1)
+            got = self._renderer()(url) or got
+        self._here.unopened = not got or _browser_error(got[1])
         if got and _browser_error(got[1]):
             self._note(f"The hidden browser couldn't open {url}")
             return text, final
@@ -2922,6 +2927,8 @@ class Scraper:
         if got and time.time() - got[0] < 300:
             return got[1]
         out = self._episodes(url)
+        if getattr(self._here, "unopened", False) and not out[0]:
+            return out                       # (not opened just now: no saying it has none)
         for old in [k for k, v in list(memo.items()) if time.time() - v[0] > 300]:
             memo.pop(old, None)
         memo[url] = (time.time(), out)
@@ -2935,6 +2942,7 @@ class Scraper:
         def anikoto_id(page_text):
             return (re.search(r"\bdata-anime-id=[\"'](\d+)[\"']", page_text, re.I)
                     or re.search(r"\bid=[\"'](?:watch-main|wrapper|main-wrapper)[\"'][^>]*\bdata-id=[\"'](\d+)[\"']", page_text, re.I))
+        self._here.unopened = False
         try:
             raw = fetch(entry_url)
         except ScrapeError as e:
@@ -3023,6 +3031,9 @@ class Scraper:
             eps = {}            # a few numbered links (related films, "Movie 2"...) aren't an episode list
         itself = not eps and bool(re.search(r"(?:^|&)ep=", urllib.parse.urlsplit(final).query)
                                   or re.search(r"\bepisodes?\b", text[:400000], re.I) or videos_in(page, text))
+        if not eps and getattr(self._here, "unopened", False):
+            self._here.unsure = True         # (nor when the browser couldn't open it: read again the next time)
+            return {"eps": {}, "final": final, "itself": itself, "cached": False}
         lists[k] = {"at": time.time(), "entry": entry["url"], "final": final, "itself": itself,
                     "eps": {f"{'' if a is None else a}:{b}": url for (a, b), url in eps.items()}}
         self._remember(item["id"], site, eplists=lists)

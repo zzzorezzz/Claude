@@ -211,6 +211,7 @@ MENU_NAMED_JS = r"""const EPISODE = /\b(ep|episode|eps|chapter)\.?\s*\d|^\d{1,4}
 CLICK_JS = r"""(() => {
   const want = __WANT__;
   if (want.frame ? location.host !== want.frame : window.top !== window) return;
+  if (!/^(?:https?|file):$/.test(location.protocol)) return;      // (the browser's own error page isn't the site)
   if (window.__waClick) return; window.__waClick = true;
   const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
   __MENU_NAMED__
@@ -777,11 +778,11 @@ def carried(fn, stop=None):
     def run(*args, **kwargs):
         if behind:
             _here.background = True
-        _here.stops = stops
+        before, _here.stops = getattr(_here, "stops", ()), stops
         try:
             return fn(*args, **kwargs)
         finally:
-            _here.stops = ()
+            _here.stops = before
     return run
 
 
@@ -1350,6 +1351,11 @@ def catch_video(url, timeout=30, click=None):
             while time.time() < deadline:
                 if stopped():
                     return None
+                if failed_page(opts, videos()):
+                    win.load_url(url)
+                    deadline = time.time() + timeout
+                if came_to_nothing(opts, videos(), deadline - timeout, quick):
+                    break
                 if quick and no_such_button(opts, videos(), deadline - timeout):
                     # (no Sub to press here: what this page plays by itself, then - without opening it again)
                     quick, click = False, None
@@ -1389,6 +1395,32 @@ def catch_video(url, timeout=30, click=None):
                     "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at"))}
         finally:
             _close(win)
+
+
+def failed_page(opts, found):
+    """The page asked for didn't open - the hidden browser shows its own error page (the connection
+    dropped for a moment) - and it isn't trying again by itself: time to open it again (twice at most)."""
+    if found or not str((opts.get("where") or {}).get("href") or "").startswith(("chrome-error:", "edge-error:")):
+        opts.pop("failed_at", None)
+        return False
+    if time.time() - opts.setdefault("failed_at", time.time()) < 1.2 or opts.get("reloads", 0) >= 2:
+        return False
+    opts["reloads"] = opts.get("reloads", 0) + 1
+    for k in ("where", "failed_at", "no_click"):         # (nothing to press on an error page says nothing of the site)
+        opts.pop(k, None)
+    return True
+
+
+def came_to_nothing(opts, found, since, quick=False):
+    """No Sub to press, no video and no servers in 15 seconds: the page got stuck, better opened again.
+    Or its Sub was pressed in passing (`quick`) and no video came in 8 seconds (it takes 2 or 3; Miruro's
+    player sometimes doesn't start after it): opened again without pressing. Or the browser's own
+    error page is still there after opening it twice more: the site can't be reached."""
+    if opts.get("reloads", 0) >= 2 and opts.get("failed_at") and time.time() > opts["failed_at"] + 5:
+        return not found
+    if quick and opts.get("clicked_at"):
+        return not found and time.time() > opts["clicked_at"] + 8
+    return bool(opts.get("gave_up")) and not found and not opts.get("servers") and time.time() > since + 15
 
 
 def no_such_button(opts, found, since):
