@@ -49,6 +49,11 @@ class NamesTest(unittest.TestCase):
     def test_a_title_that_is_only_a_number_or_common_words_is_found(self):
         for name in ("1917", "24", "The 100", "86", "Free!", "X"):
             self.assertGreaterEqual(scrape.score(name, wanted(name)), 90, name)
+        self.assertGreaterEqual(scrape.score("The 100 Season 2", wanted("The 100", 2014, "tv", 2)), 90)
+        self.assertLess(scrape.score("The 100 Season 3", wanted("The 100", 2014, "tv", 2)), scrape.MATCH_TO_PLAY)
+        self.assertEqual(scrape.score("...", wanted("!!!")), 0)
+        self.assertGreaterEqual(scrape.score("Doctor Who", wanted("Doctor Who (2005)", 2006, "tv")), 90)
+        self.assertEqual(scrape.score("SPY×FAMILY", wanted("SPY x FAMILY", kind="tv")), 100)
         self.assertGreaterEqual(scrape.score("Watch 1917 Online Free", wanted("1917", 2019)), 90)
         for other, name in (("1918", "1917"), ("24 Hours", "24"), ("Free Guy", "Free!"), ("The 101", "The 100")):
             self.assertLess(scrape.score(other, wanted(name)), 40, other)
@@ -89,6 +94,24 @@ class FinderTest(unittest.TestCase):
             # (a page named as the season itself numbers its own)
             entry = {"url": "https://s.test/op2", "name": "One Piece Season 2"}
             self.assertEqual(self.s._episode_on(SITE, self.item, entry, 2, 2, 3, 64)[0], "https://s.test/op/ep-3")
+
+    def test_a_seasons_own_page_with_a_special_more_is_numbered_from_1(self):
+        item = dict(series("tmdb", "tv/9", "Show", ((1, 12), (2, 12))), id="i")
+        entry = {"url": "https://s.test/op", "name": "Show"}
+        for top, want in ((13, "ep-3"), (24, "ep-15")):
+            idx = {"eps": {(None, n): f"https://s.test/op/ep-{n}" for n in range(1, top + 1)}, "final": "https://s.test/op", "itself": False, "cached": False}
+            with mock.patch.object(self.s, "_episode_index", return_value=idx):
+                self.assertTrue(self.s._episode_on(SITE, item, entry, 2, 2, 3, 15)[0].endswith(want), top)
+
+    def test_what_a_search_called_off_half_read_isnt_kept(self):
+        stop = threading.Event()
+        stop.set()
+        webtools.carried(lambda: self.s._remember("i", SITE, episodes={"1:3": "guess"}), stop)()
+        self.assertFalse(self.s.remembered("i", SITE))
+        off = threading.Event()
+        self.s.render, self.s.can_render = (lambda url: off.set()), (lambda: True)          # (called off while it waited its turn)
+        with self.assertRaises(scrape.ScrapeError):
+            webtools.carried(lambda: self.s._renderer()("https://s.test/"), off)()
 
     def test_the_title_you_choose_isnt_undone_by_a_lookup_already_going_on(self):
         self.s._remember("i", SITE, entries={"2": {"url": "wrong", "name": "W"}})
@@ -139,7 +162,7 @@ class FinderTest(unittest.TestCase):
 
     def test_no_sub_button_and_a_video_already_there_is_that_video(self):
         now = time.time()
-        self.assertTrue(webtools.no_such_button({}, [("v", {}, now - 5)], now - 7))
+        self.assertTrue(webtools.no_such_button({}, [("v", {}, now - 8)], now - 9))
         self.assertFalse(webtools.no_such_button({}, [("v", {}, now - 1)], now - 7))
         self.assertFalse(webtools.no_such_button({"clicked_at": now}, [("v", {}, now - 9)], now - 30))
         self.assertTrue(webtools.waited_enough(None, {}, [("v", {}, now - 9)], now - 10))
@@ -223,6 +246,20 @@ class PlayTest(AppTest):
             self.assertTrue(self.app.play_scraped(item, {"season": 1, "episode": 1})["superseded"])
         self.assertEqual(play.call_count, 1)
 
+    def test_a_dub_chosen_before_that_isnt_out_plays_the_sub(self):
+        from watchlist.server import OnlineError
+        item, asked = self.app.store.add(series()), []
+        self.app._online_track[item["id"]] = "dub"
+
+        def video(item, s, e, track="", **k):
+            asked.append(track)
+            raise OnlineError("no dub" if track else "stop here")
+        with mock.patch.object(self.app, "_video_sites", return_value=[SITE]), mock.patch.object(self.app, "_episode_video", side_effect=video):
+            self.assertEqual(self.app.play_scraped(item, {"season": 1, "episode": 1})["error"], "stop here")
+            self.assertEqual(asked, ["dub", ""])
+            self.app.play_scraped(item, {"season": 1, "episode": 1, "track": "dub"})
+        self.assertEqual(asked, ["dub", "", "dub"])               # (asked for now: said when there's none)
+
     def test_season_0_is_a_season(self):
         self.assertEqual((num(0, 2), num(None, 2), num("", None, 3), num("0")), (0, 2, 3, 0))
 
@@ -284,6 +321,16 @@ class ListTest(AppTest):
         self.app.store.update_many({i: {"rating": 8.0, "updated": 2} for i in ids})
         self.assertEqual(self.app.store.version, v)                 # (nothing new: nothing to draw again)
 
+    def test_a_title_matched_again_meanwhile_keeps_its_new_info(self):
+        item = self.app.store.add(series(source_id="1", title="Wrong"))
+        patches = {}
+        with mock.patch("watchlist.metadata.details", return_value={"title": "Wrong", "rating": 1.0}):
+            self.app.refresh_metadata(item, patches)
+        self.app.store.update(item["id"], {"source_id": "999", "title": "Right"})
+        self.app._saved_together(patches)
+        got = self.app.store.get(item["id"])
+        self.assertEqual((got["title"], got["source_id"], "_of" in got), ("Right", "999", False))
+
     def test_favourites_are_kept(self):
         server = make_server(self.app, 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -323,6 +370,44 @@ class FilesTest(AppTest):
         t = self.app.torrents
         t.unread = True
         self.assertEqual((t.clean_leftovers(), t.clean_old(time.time() + 10 ** 7)), (0, 0))
+
+    def test_a_list_of_torrents_set_aside_is_taken_back_the_next_time(self):
+        folder = self.dir / "t2"
+        folder.mkdir()
+        rec = {"hash": "a" * 40, "save_path": str(folder), "files": [{"path": "ep.mkv", "index": 0, "size": 4}], "item_id": "x"}
+        (folder / "torrents.json").write_text("{}")
+        (folder / "torrents.json.kept-1").write_text(json.dumps({"torrents": {"a" * 40: rec}, "keep": {"x": True}, "stay": ["D:/s.mkv"]}))
+        t = torrents.Torrents.__new__(torrents.Torrents)
+        t.state_path, t.records, t.keep, t.seen, t.stay, t.unread = folder / "torrents.json", {}, {}, {}, [], False
+        t._take_back({})
+        self.assertEqual((list(t.records), t.keep, t.stay, t.unread), (["a" * 40], {"x": True}, ["D:/s.mkv"], False))
+        self.assertEqual(list(json.loads((folder / "torrents.json").read_text())["torrents"]), ["a" * 40])
+        self.assertFalse(list(folder.glob("*.kept-*")))              # (once)
+        (folder / "torrents.json.kept-2").write_text("not a list")
+        t._take_back({})
+        self.assertTrue(t.unread)                                 # (can't be read: nothing's deleted)
+
+    def test_two_streams_can_read_the_same_piece(self):
+        t = torrents.Torrents.__new__(torrents.Torrents)
+        t._pieces, t._piece_cond = {}, threading.Condition()
+        both, got = threading.Barrier(2), []
+
+        class Handle:
+            def have_piece(self, n):
+                return True
+
+            def read_piece(self, n):
+                def answer():
+                    both.wait(5)
+                    with t._piece_cond:
+                        t._pieces[("h", n)] = b"data"
+                        t._piece_cond.notify_all()
+                threading.Thread(target=answer, daemon=True).start()
+        with mock.patch.object(torrents.lt, "PIECES_FROM_DISK", False, create=True):
+            ts = [threading.Thread(target=lambda: got.append(t._piece("h", Handle(), 1))) for _ in range(2)]
+            [x.start() for x in ts]
+            [x.join(8) for x in ts]
+        self.assertEqual(got, [b"data", b"data"])
 
     def test_kept_means_moved(self):
         src, out = self.dir / "ep.mkv", self.dir / "dl" / "ep.mkv"
@@ -453,6 +538,38 @@ class PartyTest(unittest.TestCase):
         while time.time() < end and (guest.conn is old or not any(n.startswith("Ben") for n in host.people)):
             time.sleep(0.1)
         self.assertTrue(guest.active and guest.conn is not old)
+
+    def test_a_server_that_only_hangs_up_isnt_called_for_ever(self):
+        p, calls, ends = party.Party("127.0.0.1:1", "r", "Ben", "guest", on_end=lambda _, why: ends.append(why)), [], []
+        conn = mock.Mock()
+        conn.read.return_value = None
+
+        def opened(timeout):
+            calls.append(1)
+            return conn
+        p.conn, p.active = conn, True
+        p._listed.set()
+        with mock.patch.object(p, "_open", side_effect=opened), mock.patch.object(party, "RECONNECT_FOR", 1), mock.patch.object(party, "time", wraps=time) as t:
+            t.sleep.side_effect = lambda s: time.sleep(s / 4)
+            p._read_loop()
+        self.assertLess(len(calls), 6)
+        self.assertEqual(len(ends), 1)
+
+    def test_back_before_the_host_the_guests_player_stays(self):
+        p = party.Party("127.0.0.1:1", "r", "Ben", "guest", resolve=lambda *a: None)
+        p.active, p.conn, p.session, p._following, p._rejoined = True, mock.Mock(), mock.Mock(ended=False), "1:3", True
+        p.people = {"Ben": None, "Ann": {"name": "x", "watchlist": {"host": True}}}
+        p._handle("List", {"r": {"Ben": {}}})
+        self.assertTrue(p._no_host)
+        p._apply_room_state(p.session, 0.0, True, True, None)
+        time.sleep(1.2)
+        self.assertEqual((p.session.stop.call_count, [c for c in p.session.send.call_args_list if "seek" in str(c)]), (0, []))
+        p.people["Ann"] = {"name": "x", "duration": 9, "watchlist": {"host": True, "key": "1:3"}}
+        end = time.time() + 5
+        while p._no_host and time.time() < end:
+            time.sleep(0.1)
+        self.assertEqual((p._no_host, p.leader), (False, "Ann"))
+        p.active = False
 
     def test_guests_wait_for_a_host_whose_connection_dropped(self):
         p = party.Party("127.0.0.1:1", "r", "Ben", "guest", leader="Ann")

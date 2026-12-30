@@ -459,7 +459,7 @@ class App:
         patch.update({k: fresh[k] for k in ("next_air", "last_air") if k in fresh})
         patch["updated"] = time.time()
         if into is not None:
-            into[item["id"]] = patch
+            into[item["id"]] = dict(patch, _of=(item["source"], item["source_id"]))
             return None
         return self.store.update(item["id"], patch)
 
@@ -548,7 +548,7 @@ class App:
                 if info is None:
                     continue
                 checked[item["id"]] = now
-                patches[item["id"]] = self._anilist_patch(item, info)
+                patches[item["id"]] = dict(self._anilist_patch(item, info), _of=(item["source"], item["source_id"]))
         self._saved_together(patches)
 
     @staticmethod
@@ -3267,20 +3267,29 @@ class App:
         track = str(body.get("track") or "")
         if not track and body.get("stream"):
             track = (str(body["stream"]).split(":") + ["", ""])[1]
+        kept_track = False
         if series:
             # (Sub or Dub as last chosen in the player for this title - the next episodes too)
             if track:
                 self._online_track[item["id"]] = track
             else:
                 track = self._online_track.get(item["id"], "")
+                kept_track = bool(track)
 
         def over():
             """Another play was asked for meanwhile (this title's or another's): that one opens."""
             return (run and self._scrape_runs.get(item["id"]) != run) or self._play_seq != seq
         gone = {"ok": False, "superseded": True, "error": "skipped"}
         try:
-            site, found = self._episode_video(item, season, episode, track=track, prefer=str(body.get("site") or ""),
-                                              pin=str(body.get("entry") or ""))
+            where = {"prefer": str(body.get("site") or ""), "pin": str(body.get("entry") or "")}
+            try:
+                site, found = self._episode_video(item, season, episode, track=track, **where)
+            except OnlineError as e:
+                if not kept_track or e.choices or over():
+                    raise
+                # (the Dub you chose before isn't out for this episode: it plays all the same)
+                track = ""
+                site, found = self._episode_video(item, season, episode, track="", **where)
         except OnlineError as e:
             if body.get("open_page") and e.page:
                 self.open_link(e.page)

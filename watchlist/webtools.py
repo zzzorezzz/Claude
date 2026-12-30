@@ -1255,10 +1255,10 @@ def render(url, timeout=20, settle=2.5, then=None, cards=False):
         if win is None:
             return None
         try:
-            if not win.events.loaded.wait(timeout / 2):
+            if not win.events.loaded.wait(timeout * 0.75):
                 # (one picture or script of it that never comes: the rest is there - loading stops, and it's read)
                 _stop_loading(win, opts)
-                if not win.events.loaded.wait(timeout / 2):
+                if not win.events.loaded.wait(timeout * 0.25):
                     return None
             if then:
                 start = win.get_current_url() or url
@@ -1353,7 +1353,7 @@ def catch_video(url, timeout=30, click=None):
                 if quick and no_such_button(opts, videos(), deadline - timeout):
                     # (no Sub to press here: what this page plays by itself, then - without opening it again)
                     quick, click = False, None
-                    opts["gave_up"] = opts["no_click"] = True
+                    opts["gave_up"] = True
                     if videos():
                         got.set()
                 got.wait(0.5)
@@ -1375,7 +1375,7 @@ def catch_video(url, timeout=30, click=None):
                 # what played by itself instead - that would look like a switch that worked)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers_of(opts, url)}
             if not found and opts.get("gave_up"):
-                return {"url": "", "headers": {}, "subs": [], "servers": servers_of(opts, url), "no_click": True, "gave_up": True}
+                return {"url": "", "headers": {}, "subs": [], "servers": servers_of(opts, url), "no_click": bool(opts.get("no_click")), "gave_up": True}
             if not found:
                 servers = servers_of(opts, url)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers} if servers else None
@@ -1393,10 +1393,11 @@ def catch_video(url, timeout=30, click=None):
 
 def no_such_button(opts, found, since):
     """The Sub switch looked for in passing isn't on this page: its script said so, a video came by
-    itself and nothing was pressed for 4 seconds after, or 15 seconds went by."""
+    itself and nothing was pressed for 7 seconds after, or 15 seconds went by. (Only its script saying
+    so counts towards not looking for one on that site again.)"""
     if opts.get("clicked_at"):
         return False
-    return bool(opts.get("no_click")) or time.time() > since + 15 or bool(found and time.time() - found[0][2] > 4)
+    return bool(opts.get("no_click")) or time.time() > since + 15 or bool(found and time.time() - found[0][2] > 7)
 
 
 def waited_enough(click, opts, found, since):

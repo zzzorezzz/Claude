@@ -534,14 +534,16 @@ class Store:
             return [self._view(self._items[i]) for i, at in self._moved.items() if at > n and i in self._items]
 
     def update_many(self, patches: dict):
-        """Several titles' info ({id: patch}) saved in one go; ones that aren't there any more are passed over."""
+        """Several titles' info ({id: patch}) saved in one go; ones that aren't there any more - or that
+        are matched to something else by now than the "_of" they were fetched for - are passed over."""
         with self._lock:
             self._open()
             changed = False
             for item_id, patch in patches.items():
                 item = self._items.get(item_id)
-                patch = {k: v for k, v in patch.items() if k not in LOCAL_DEFAULTS and k != "positions"}
-                if item is None or not patch:
+                of = patch.get("_of")
+                patch = {k: v for k, v in patch.items() if k not in LOCAL_DEFAULTS and k not in ("positions", "_of")}
+                if item is None or not patch or (of and tuple(of) != (item.get("source"), item.get("source_id"))):
                     continue
                 new = {k: copy.deepcopy(v) for k, v in patch.items() if item.get(k) != v}
                 changed = changed or any(k != "updated" for k in new)

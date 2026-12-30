@@ -677,14 +677,14 @@ def _numbers(text, own=()):
 
 def _own_years(names, year):
     """The years that are part of a title's name ("Blade Runner 2049", "Wonder Woman 1984") - not
-    the year it came out, which sites put beside it."""
-    return {y for n in names for y in re.findall(r"\b(?:19|20)\d\d\b", n) if y != str(year or "")}
+    the year it came out, which sites put beside it - or in brackets ("Doctor Who (2005)")."""
+    return {y for n in names for y in re.findall(r"(?<![(\[])\b(?:19|20)\d\d\b(?![)\]])", n) if y != str(year or "")}
 
 
 # What a site adds to a name, and small words that tell no two titles apart.
 _BESIDE = {"watch", "online", "free", "hd", "full", "movie", "movies", "film", "tv", "series", "anime", "show", "the", "a", "an",
            "episode", "episodes", "sub", "dub", "subbed", "dubbed", "english", "streaming", "stream", "season"}
-_TELLING = {"full", "free", "new", "x", "s"}     # (left out of a name's words, yet "Full House" isn't "House")
+_TELLING = {"full", "free", "new", "x"}     # (left out of a name's words, yet "Full House" isn't "House")
 
 
 def _plain_score(text, wanted):
@@ -693,14 +693,16 @@ def _plain_score(text, wanted):
     year = str(wanted.get("year") or "")
 
     def words(n):
-        all_ = library.norm(n).split()
+        # (its season is looked at by itself: "The 100 Season 2" is "The 100")
+        n = library.norm(n)
+        all_ = (re.sub(r"\b(?:season\s*\d+|s\d{1,2}|\d+(?:st|nd|rd|th)\s+season)\b", " ", n).split() or n.split())
         own = [w for w in all_ if w not in _BESIDE and w != year]
         return own or [w for w in all_ if w != year] or all_
     mine = words(text)
     for name in wanted["names"]:
-        if library.norm(text) == library.norm(name):
+        if library.norm(text) and library.norm(text) == library.norm(name):
             return 100
-        if not _base_words(name) and mine == words(name):
+        if mine and not _base_words(name) and mine == words(name):
             return 96
     return 0
 
@@ -746,8 +748,8 @@ def score(text, wanted):
         # ("Full House" isn't "House": a word otherwise passed over, in one name only - unless it's
         # the site's own "Full Episodes", "X online free")
         told = {w for w in library.norm(re.sub(r"(?i)\bfull\s+(?:episodes?|movie|series|hd)|\b(?:online|for)\s+free|\bfree\s+(?:online|hd|stream\w*)",
-                                               " ", text)).split() if w in _TELLING}
-        s -= min(24, 14 * len(told ^ {w for w in library.norm(name).split() if w in _TELLING})) if mine and s > 0 else 0
+                                               " ", text.replace("×", " x "))).split() if w in _TELLING}
+        s -= min(24, 14 * len(told ^ {w for w in library.norm(name.replace("×", " x ")).split() if w in _TELLING})) if mine and s > 0 else 0
         best = max(best, s)
     if best <= 0:
         return 0
@@ -2463,6 +2465,8 @@ class Scraper:
             if webtools.stopped():
                 raise ScrapeError("called off")      # (what it was for is found already)
             got = _with_cards(render, url) if cards else render(url)
+            if webtools.stopped():
+                raise ScrapeError("called off")      # (while it waited its turn: not a page without scripts)
             return got if got and isinstance(got[0], str) else None      # (a page that came back empty: not read)
         return safe
 
@@ -2893,6 +2897,9 @@ class Scraper:
             mine[key] = self._chosen.get(key, 0)
 
     def _remember(self, item_id, site, **patch):
+        from . import webtools
+        if webtools.stopped():
+            return                           # (another site had it first: what's half read here isn't kept)
         begun = self._here.__dict__.get("begun") or {}
         key = (item_id, site["id"])
         if key in begun and begun[key] != self._chosen.get(key, 0):
@@ -3090,8 +3097,12 @@ class Scraper:
             whole = not _season_of_text(entry.get("name") or "") and not re.search(
                 r"\b(?:arc|part|cour|season|saga|chapter|final)\b", entry.get("name") or "", re.I)
             here = next((s.get("episodes") or 0 for s in item.get("seasons") or [] if s.get("number") == season), 0)
+            # (only when it goes well past this season, and past the ones before it: a season's own page
+            # with a special more is numbered from 1)
+            top = max((n for _, n in eps), default=0)
             counts_on = bool(tv_season and season > 1 and absolute and whole and here and eps
-                             and all(s is None for s, _ in eps) and max(n for _, n in eps) > here)
+                             and all(s is None for s, _ in eps) and top > here + max(2, here * 0.15)
+                             and top > absolute - episode)
             if counts_on:
                 url = eps.get((None, absolute))
             else:

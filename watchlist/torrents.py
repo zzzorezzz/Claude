@@ -23,6 +23,7 @@ Files go in "Watchlist torrents" inside your downloads folder (which the
 download sorting skips), or in the app's data folder without one.
 """
 
+import json
 import os
 import random
 import secrets
@@ -270,6 +271,7 @@ class Torrents:
         # (the list of torrents is there but another program held it: nothing's written over it, and
         # nothing's deleted as "left over", until the app starts again)
         self.unread = str(self.state_path) in config.UNREADABLE
+        self._take_back(state if isinstance(state, dict) else {})
         self.port_in = int(state.get("port") or 0) if isinstance(state, dict) else 0     # (the port others reach it on)
         self._last_clean = time.time() - CLEAN_EVERY + 120      # the first look, two minutes after starting
         self._last_have = 0.0
@@ -430,9 +432,31 @@ class Torrents:
 
     def _save(self):
         with self.lock:
-            write_json(self.state_path, {"torrents": self.records, "keep": self.keep, "seen": self.seen,
-                                         "port": self.port_in, "stay": self.stay}, durable=True)
+            write_json(self.state_path, self._state(), durable=True)
             self._dirty = False
+
+    def _state(self):
+        return {"torrents": self.records, "keep": self.keep, "seen": self.seen, "port": self.port_in, "stay": self.stay}
+
+    def _take_back(self, state):
+        """A list of torrents set aside because another program held it when the app last started
+        (config.write_json: .kept-...): what's in it is taken back in, before anything's looked at as
+        left over. Until that works, nothing's deleted (unread)."""
+        for kept in sorted(self.state_path.parent.glob(f"{self.state_path.name}.kept-*")):
+            try:
+                with open(kept, encoding="utf-8") as fh:
+                    old = json.load(fh)
+                for mine, key in ((self.records, "torrents"), (self.keep, "keep"), (self.seen, "seen")):
+                    for k, v in (old.get(key) or {}).items():
+                        mine.setdefault(k, v)
+                self.stay += [str(p) for p in old.get("stay") or [] if str(p) not in self.stay]
+                if self.unread:
+                    continue                 # (the newer one is held now: both, the next time)
+                write_json(self.state_path, dict(state, torrents=self.records, keep=self.keep, seen=self.seen, stay=self.stay),
+                           durable=True)
+                os.replace(kept, kept.with_name(kept.name.replace(".kept-", ".back-")))
+            except (OSError, ValueError, AttributeError, TypeError):
+                self.unread = True
 
     # ---- the background loop: alerts, newly found file lists, cleaning up
 
@@ -1222,13 +1246,24 @@ class Torrents:
             raise TorrentError("the torrent was removed") from e
         if getattr(lt, "PIECES_FROM_DISK", False):
             return lt.piece_bytes(handle, piece, self.records[h]["save_path"])
+        key = (h, piece)
         with self._piece_cond:
-            self._pieces.pop((h, piece), None)
-            handle.read_piece(piece)
-            while (h, piece) not in self._pieces:
-                if not self._piece_cond.wait(timeout=15):
-                    raise TorrentError("couldn't read the downloaded data")
-            return self._pieces.pop((h, piece))
+            readers = self.__dict__.setdefault("_piece_readers", {})
+            readers[key] = readers.get(key, 0) + 1
+            try:
+                self._pieces.pop(key, None)
+                handle.read_piece(piece)
+                until = time.time() + 15
+                while key not in self._pieces:
+                    if not self._piece_cond.wait(timeout=max(0.01, until - time.time())) and time.time() >= until:
+                        raise TorrentError("couldn't read the downloaded data")
+                return self._pieces[key]
+            finally:
+                # (two streams can read the same piece: it goes once the last of them has it)
+                readers[key] -= 1
+                if readers[key] <= 0:
+                    readers.pop(key, None)
+                    self._pieces.pop(key, None)
 
     def size(self, h, index):
         return self._file(self._rec(h), index)["size"]

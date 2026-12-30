@@ -255,6 +255,10 @@ class Party:
         self._file_key = None        # what's loaded, as announced
         self._announced = False
         self._init_pending = False   # a guest's new file waits for the room's position
+        # A dropped connection: since when, when the server was last called, back but not listed yet,
+        # refused; and back before the host is.
+        self._lost_at, self._called_at, self._rejoined, self._refused = None, 0.0, False, False
+        self._no_host = self._was_alone = False
         self._leader_file = None
         self._rejoin = None          # what you were doing when the connection dropped (told again on joining)
         self._last_leader_key = None
@@ -489,14 +493,24 @@ class Party:
                 break
         if self.active:
             self.leave(reason)
+        elif self._refused:
+            self.on_end(self, self.ended)        # (the server wouldn't have you back)
 
     def _back(self):
         """The connection dropped (Wi-Fi for a moment, the server started again): the same room
         joined again, for up to a minute - the player stays open. False when it couldn't be."""
-        self.osd("Lost the watch party for a moment - joining it again…", 5)
-        until = time.time() + RECONNECT_FOR
+        now = time.time()
+        if self._lost_at is None:
+            self._lost_at = now
+            self.osd("Lost the watch party for a moment - joining it again…", 5)
+        # (counted from when it was lost until the server says hello: one that takes the call and
+        # hangs up - a relay whose server is gone - isn't called again and again for ever)
+        until = self._lost_at + RECONNECT_FOR
         wait = 0.5
+        if now - self._called_at < 5:
+            time.sleep(2)
         while self.active and time.time() < until:
+            self._called_at = time.time()
             try:
                 conn = self._open(8)
             except (OSError, PartyError):
@@ -514,6 +528,7 @@ class Party:
                 self._announced, self._file_key = False, None
                 self._init_pending = self.role == "guest"
                 self._rejoin = mine
+                self._rejoined = True
             try:
                 old.close()
             except Exception:  # noqa: BLE001 - gone already
@@ -528,6 +543,7 @@ class Party:
                 self.me = name if isinstance(name, str) and name else self.me
                 self.people.setdefault(self.me, None)
                 self._joined.set()
+                self._lost_at = None
                 if self._rejoin is not None:
                     # (back after a dropped connection: who's here now, and what you're doing)
                     mine, self._rejoin = self._rejoin, None
@@ -537,14 +553,23 @@ class Party:
             elif command == "Error":
                 message = _dict(value).get("message")
                 self.ended = message if isinstance(message, str) and message else "the watch-party server refused"
+                self._refused = self._listed.is_set()
                 self._joined.set()
                 self.active = False
             elif command == "List":
                 # Servers that don't keep rooms apart list everyone: only this room counts.
+                led = self.leader_name()
                 self.people = {name: clean_file(_dict(info).get("file"))
                                for name, info in _dict(_dict(value).get(self.room)).items()}
                 self.people.setdefault(self.me, None)
                 self._listed.set()
+                if self._rejoined and self.role == "guest" and not self._host_here():
+                    # (back before the host is: what you watch stays as it is until they're back)
+                    if not self._no_host:
+                        self._no_host = self._was_alone = True
+                        self.osd("Waiting for the host to come back…", 5)
+                        threading.Thread(target=self._end_after_leader_left, args=(led or "The host", False), daemon=True).start()
+                self._rejoined = False
                 self._follow_leader()
             elif command == "Set":
                 self._handle_set(_dict(value))
@@ -621,6 +646,10 @@ class Party:
                             self.osd(f"{name} is here and ready", 4)
                     self._follow_leader()
 
+    def _host_here(self):
+        """Who's hosting, of those here now ("" when nobody says they are)."""
+        return next((n for n, f in self.people.items() if n != self.me and ((f or {}).get("watchlist") or {}).get("host")), "")
+
     def _end_after_leader_left(self, name, said=True):
         """The host left: the party's over - unless they only lost the connection and are back
         within half a minute (perhaps under a name with a mark added: the old one's still there)."""
@@ -628,10 +657,10 @@ class Party:
         while time.time() < until and self.active:
             time.sleep(0.5)
             with self.lock:
-                back = None if said else next((n for n, f in self.people.items() if n != self.me
-                                               and ((f or {}).get("watchlist") or {}).get("host")), None)
+                back = "" if said else self._host_here()
                 if back:
                     self.leader = back
+                    self._no_host = False
                     self._follow_leader()
                     return
         if not self.active or self.role == "host":
@@ -643,7 +672,7 @@ class Party:
     # ---- a guest following the host
 
     def _follow_leader(self):
-        if self.role != "guest" or not self.resolve:
+        if self.role != "guest" or not self.resolve or self._no_host:
             return
         file_ = self.leader_file()
         state, meta = self.person_state(file_)
@@ -920,7 +949,12 @@ class Party:
             self._send_state(None, None, False, latency, False)
 
     def _apply_room_state(self, session, position, paused, do_seek, set_by):
+        if self.role == "guest" and self._no_host:
+            return                   # (the server started again and the host isn't back: the room's place is nobody's)
         if self.role == "guest" and self._init_pending:
+            if self._was_alone and not set_by:
+                return               # (the host is back, their place isn't said yet)
+            self._was_alone = False
             # Starting a file: go to where the room is, playing or paused like the room.
             leader = self.leader_file() or {}
             mine = self.people.get(self.me) or {}

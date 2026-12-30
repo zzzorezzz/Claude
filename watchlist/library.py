@@ -589,7 +589,7 @@ class Library:
             folder = spath.parent
             # (its own name, with less and less of its end - "Show - 05.en.forced" - and the folder it's in)
             bits = spath.stem.lower().split(".")
-            names = {".".join(bits[:n]) for n in range(1, len(bits) + 1)} | {p.lower() for p in folder.parts[-2:]}
+            names = dict.fromkeys([".".join(bits[:n]) for n in range(1, len(bits) + 1)] + [p.lower() for p in folder.parts[-2:]])
             for d in dict.fromkeys(str(x) for x in (folder, folder.parent, folder.parent.parent)):
                 here = videos_by_dir.get(d, [])
                 nearby += here
@@ -597,7 +597,7 @@ class Library:
                           + (by_episode.get((d, s["episodes"][0]), []) if s["episodes"] else [])):
                     likely[v["path"]] = v
             best, best_score = None, 0
-            for v in likely.values():
+            for v in [v for v in nearby if v["path"] in likely]:         # (in the folder's order: the first of two alike)
                 if v.get("how") == "ignored":
                     continue
                 siblings = videos_by_dir.get(str(Path(v["path"]).parent), [])

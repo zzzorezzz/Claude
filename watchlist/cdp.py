@@ -647,7 +647,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 if quick and webtools.no_such_button(opts, videos(), deadline - timeout):
                     # (no Sub to press here: what this page plays by itself, then - without opening it again)
                     quick, click = False, None
-                    opts["gave_up"] = opts["no_click"] = True
+                    opts["gave_up"] = True
                     if videos():
                         got.set()
                 got.wait(0.5)
@@ -669,7 +669,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 # what played by itself instead - that would look like a switch that worked)
                 return {"url": "", "headers": {}, "subs": [], "servers": webtools.servers_of(opts, url)}
             if not found and opts.get("gave_up"):
-                return {"url": "", "headers": {}, "subs": [], "servers": webtools.servers_of(opts, url), "no_click": True, "gave_up": True}
+                return {"url": "", "headers": {}, "subs": [], "servers": webtools.servers_of(opts, url), "no_click": bool(opts.get("no_click")), "gave_up": True}
             if not found:
                 servers = webtools.servers_of(opts, url)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers} if servers else None
