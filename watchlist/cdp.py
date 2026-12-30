@@ -762,7 +762,7 @@ def render(url, timeout=20, settle=2.5, open_page=None, then=None, cards=False):
                 while time.time() < deadline:
                     time.sleep(settle / 3)
                     count = page.run("document.getElementsByTagName('a').length + document.getElementsByTagName('iframe').length")
-                    if count == last:
+                    if count == last and not webtools.still_empty(count, cards):
                         break
                     last = count
                 # (results that are cards without links: given them, once they're all there)

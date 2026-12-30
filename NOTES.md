@@ -5,8 +5,9 @@
 Docs: `dist/1.6.1/`. Tests: in `tests/test_round19.py`.
 
 - **Covers**: the user's network resets every connection to myanimelist.net (site, API and cdn; any browser). `img` error on a MAL cover -> `otherCover` -> POST `/api/covers` -> `App.covers` (MAL id from the list's posters or `metadata.COVER_IDS`, filled by `MAL._picture`) -> `anilist_covers`, kept a month in `covers.json`. `retryPictures` (focus, online, every 2 min). Searching MyAnimeList still needs its API.
-- **Sub / Dub** (``resolve`'s auto path): the page's server list may be older than the press (`webtools.list_is_old` -> `caught["old_list"]`): then the version pressed is what plays. A page that plays the other version unpressed is opened `clean`, then that version's servers are pressed. `press_again`: a Sub / Dub press without a video in 10 s, once.
+- **Sub / Dub** (`resolve`'s auto path): the page's server list may be older than the press (`webtools.list_is_old` -> `caught["old_list"]`): then the version pressed is what plays. A page that plays the other version unpressed is opened `clean`, then that version's servers are pressed. `press_again`: a Sub / Dub press without a video in 10 s, once.
 - **Another site**: `ScrapeError.missing` ("title" / "episode", only when the site answered) -> `found["instead"]` -> `App._instead` -> toast and OSD.
+- **Search pages**: `render(cards=True)` doesn't take a page with 3 links or fewer for settled (`still_empty`): Atlantic's results came after the look on 4 of 6 fresh browsers.
 - Top bar: `/watched` marks only Watched (Collections only in the phone's bar, which has no Watched).
 
 ## Round 1.6 (2026-12-30): read again from the ground up; motion

@@ -1238,6 +1238,12 @@ def _hidden_window(url, opts, title="Watch Anything"):
         return None
 
 
+def still_empty(links, cards):
+    """A search's page with next to no links isn't "settled": its results (and its menus) aren't there
+    yet (Atlantic's, now and then). Waited for a while longer."""
+    return bool(cards) and int(links or 0) <= 3
+
+
 def render(url, timeout=20, settle=2.5, then=None, cards=False):
     """(page's HTML after its JavaScript has run, its address), or None. `then`: a script run once
     it has loaded (one that may take it to another address, which is waited for). `cards`: results
@@ -1287,7 +1293,7 @@ def render(url, timeout=20, settle=2.5, then=None, cards=False):
                 while time.time() < deadline:
                     time.sleep(settle / 3)
                     count = win.evaluate_js("document.getElementsByTagName('a').length + document.getElementsByTagName('iframe').length")
-                    if count == last:
+                    if count == last and not still_empty(count, cards):
                         break
                     last = count
                 # (results that are cards without links: given them, once they're all there)

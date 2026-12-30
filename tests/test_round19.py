@@ -202,6 +202,26 @@ class FinderTest(unittest.TestCase):
                     pass
             self.assertEqual([a for a in asked[:2] if a in ("Sub", None)], ["Sub", None][:opens], servers)
 
+    def test_a_search_page_with_nothing_on_it_yet_is_waited_for(self):
+        links = iter([0, 0, 0, 60, 60, 60])
+
+        class Page:
+            loaded = threading.Event()
+
+            def go(self, url):
+                self.loaded.set()
+
+            def run(self, js):
+                if "getElementsByTagName" in js:
+                    return next(links)
+                return "https://s.test/search" if js == "location.href" else "<html>results</html>" if "outerHTML" in js else None
+
+            def close(self):
+                pass
+        got = cdp.render("https://s.test/search", settle=0.3, open_page=lambda *a, **k: Page(), cards=True)
+        self.assertEqual((got[0], next(links)), ("<html>results</html>", 60))         # (read once they were there and settled)
+        self.assertFalse(webtools.still_empty(0, False))                               # (an episode's page: as before)
+
     def test_sub_pressed_counts_when_the_pages_list_was_told_before_it(self):
         """FLCL on Miruro, from its dub: the list still said "dub", so its sub was thrown away."""
         dub = [{"label": "sun DL", "kind": "dub", "on": True, "frame": ""}, {"label": "bee", "kind": "dub", "on": False, "frame": ""}]
