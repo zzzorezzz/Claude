@@ -222,6 +222,83 @@ class FinderTest(unittest.TestCase):
         self.assertEqual((got[0], next(links)), ("<html>results</html>", 60))         # (read once they were there and settled)
         self.assertFalse(webtools.still_empty(0, False))                               # (an episode's page: as before)
 
+    def test_a_server_that_gives_a_playlist_and_no_video_is_known(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        stop = threading.Event()
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                name = self.path.strip("/")
+                if name.startswith("refused"):
+                    self.send_error(403)
+                    return
+                if name.startswith("busy"):
+                    self.send_error(429)
+                    return
+                body = (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/low\n#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9,BANDWIDTH=5\n/%s\n" % name.split("-")[1].split(".")[0].encode()
+                        if name.startswith("master") else b"#EXTM3U\n#EXTINF:4,\n/piece-%s\n" % name.encode() if name in ("good", "dead", "low") else b"x" * 200000)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if name in ("piece-dead", "piece-low", "dead.mp4"):
+                    self.wfile.write(body[:900])
+                    self.wfile.flush()
+                    stop.wait(5)                              # (and nothing more)
+                    return
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(stop.set)
+        at = f"http://127.0.0.1:{server.server_address[1]}/"
+        for name, comes in (("master-good.m3u8", True), ("master-dead.m3u8", False), ("master-good", True), ("master-dead", False),
+                            ("film.mp4", True), ("dead.mp4", False), ("refused.m3u8", True), ("busy.m3u8", False)):
+            self.assertIs(scrape.video_comes(at + name, {}, within=1), comes, name)
+        self.assertFalse(scrape.video_comes("http://127.0.0.1:9/x.m3u8", {}, within=1))
+
+    def test_a_piece_thats_never_answered_or_stops_half_way_is_asked_for_again(self):
+        """The player waits for ever on a request its server leaves unanswered; through the app it doesn't."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        piece, asked, stop = bytes(range(256)) * 2000, [], threading.Event()
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                n = sum(1 for p, _ in asked if p == self.path)
+                asked.append((self.path, self.headers.get("Range")))
+                if self.path == "/silent" and n == 0:
+                    stop.wait(5)
+                    return
+                at = int((self.headers.get("Range") or "bytes=0-").split("=")[1].split("-")[0]) if self.path != "/nor" else 0
+                self.send_response(206 if at else 200)
+                self.send_header("Content-Length", str(len(piece) - at))
+                self.end_headers()
+                if self.path in ("/half", "/nor", "/cut") and n == 0:
+                    self.wfile.write(piece[at:300000])
+                    self.wfile.flush()
+                    if self.path != "/cut":
+                        stop.wait(5)
+                    return
+                self.wfile.write(piece[at:])
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for undo in (server.server_close, server.shutdown, stop.set):
+            self.addCleanup(undo)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        sid = hlsfix.local_url("http://127.0.0.1:1/hls/t", base + "/v.m3u8", {}, "").split("/")[5]
+        with mock.patch.object(hlsfix, "ANSWER", 0.4):
+            for path in ("/fine", "/silent", "/half", "/cut", "/nor"):
+                self.assertEqual(hlsfix.serve(sid, base + path, "b")[1], piece, path)
+        self.assertRegex([r for p, r in asked if p == "/half"][1], r"^bytes=[1-9]\d+-$")           # (from where it was)
+
     def test_sub_pressed_counts_when_the_pages_list_was_told_before_it(self):
         """FLCL on Miruro, from its dub: the list still said "dub", so its sub was thrown away."""
         dub = [{"label": "sun DL", "kind": "dub", "on": True, "frame": ""}, {"label": "bee", "kind": "dub", "on": False, "frame": ""}]
@@ -389,7 +466,7 @@ class PlayTest(AppTest):
         session = mock.Mock(ended=False)
         session.closed_by_you.return_value = False
 
-        def started(s):
+        def started(s, ready=None):
             self.app._play_seq += 1                                 # (a file of yours played while it loads)
             return False, "slow"
         with mock.patch.object(self.app, "_video_sites", return_value=[SITE]), mock.patch.object(self.app, "_episode_video", return_value=(SITE, found)), \
@@ -397,6 +474,93 @@ class PlayTest(AppTest):
                 mock.patch.object(self.app.player, "play") as play, mock.patch.object(self.app, "_web_started", side_effect=started):
             self.assertTrue(self.app.play_scraped(item, {"season": 1, "episode": 1})["superseded"])
         self.assertEqual(play.call_count, 1)
+
+    def test_another_site_plays_it_when_the_first_ones_server_is_dead(self):
+        """The Ramparts of Ice, episode 8: AnikotoTV's servers gave their playlist and no video, one
+        after another, while Miruro had it all along."""
+        item = self.app.store.add(series(title="Ramparts"))
+        sites = [dict(SITE, id=n, name=n) for n in ("AnikotoTV", "AniZone", "Miruro")]
+        self.app.START_WAIT, self.app.LOOK_LATE, self.app.CHOSEN_WAIT = 0, 0.2, 0.3
+        opened, asked = [], []
+
+        def play(plan, starts, **body):
+            """plan: site -> (seconds, "ok", "silent" or None); starts: the sites whose video starts."""
+            opened.clear(), asked.clear(), self.app._online_found.clear()
+
+            def resolve(site, *a, skip=(), **k):
+                asked.append((site["name"], tuple(skip)))
+                secs, how = plan[site["name"]]
+                time.sleep(secs)
+                if not how:
+                    raise scrape.ScrapeError("not there", missing="title")
+                return {"url": f"https://{site['name']}.test/{len(skip)}.m3u8", "referer": "", "headers": {}, "page": "p", "entry": {"url": "e"},
+                        "stream": {"id": f"s{len(skip)}", "label": f"HD-{len(skip)}", "kind": "sub"}, **({"silent": True} if how == "silent" else {})}
+
+            def session(mpv, item, entries, *a, first=0, **k):
+                opened.append(entries[first]["path"].split("/")[2].split(".")[0])
+                s = mock.Mock(ended=False, index=0, pos=1 if opened[-1] in starts else None)
+                s.closed_by_you.return_value = False
+                return s
+            real = self.app._web_started
+            with mock.patch.object(self.app, "_video_sites", return_value=sites), mock.patch.object(self.app.scraper, "resolve", side_effect=resolve), \
+                    mock.patch.object(player, "find_mpv", return_value="mpv"), mock.patch.object(self.app, "_session", side_effect=session), \
+                    mock.patch.object(self.app.player, "play"), mock.patch.object(self.app, "_online_extras"), mock.patch.object(self.app, "_link_around"), \
+                    mock.patch.object(self.app, "_web_started", side_effect=lambda s, ready=None: real(s, wait=0.4, ready=ready)), \
+                    mock.patch.object(self.app, "_playable", side_effect=lambda f: f["url"]), \
+                    mock.patch.object(self.app, "title_check", return_value=None):
+                return self.app.play_scraped(item, dict({"season": 1, "episode": 1}, **body))
+        # (the first to be found has no video coming: not opened at all)
+        got = play({"AnikotoTV": (0, "silent"), "AniZone": (9, "ok"), "Miruro": (0.3, "ok")}, ["Miruro"])
+        self.assertEqual((got["site"], opened), ("Miruro", ["Miruro"]))
+        # (it's opened and doesn't start: the site that has it by then, not its three other servers first)
+        got = play({"AnikotoTV": (0, "ok"), "AniZone": (0, None), "Miruro": (0.4, "ok")}, ["Miruro"])
+        self.assertEqual((got["ok"], got["site"], opened), (True, "Miruro", ["AnikotoTV", "Miruro"]))
+        self.assertEqual(got["instead"], "AnikotoTV couldn't play it just now - playing it from Miruro instead")
+        self.assertEqual(self.app._online_found[(item["id"], "1:1")][0]["name"], "Miruro")
+        # (the site you chose is slow: another joins in, and you're told)
+        got = play({"AnikotoTV": (3, "ok"), "AniZone": (0, None), "Miruro": (0, "ok")}, ["Miruro"], site="AnikotoTV")
+        self.assertEqual((got["site"], got["instead"]), ("Miruro", "AnikotoTV was taking too long - playing it from Miruro instead"))
+        # (...and has it in time: the others aren't even asked)
+        got = play({"AnikotoTV": (0, "ok"), "AniZone": (0, "ok"), "Miruro": (0, "ok")}, ["AnikotoTV"], site="AnikotoTV")
+        self.assertEqual((got["site"], got["instead"], asked), ("AnikotoTV", "", [("AnikotoTV", ())]))
+        # (no other site has it: its next server)
+        got = play({"AnikotoTV": (0, "ok"), "AniZone": (0, None), "Miruro": (0, None)}, [])
+        self.assertFalse(got["ok"])
+        self.assertEqual([s for n, s in asked if n == "AnikotoTV"][:3], [(), ("s0",), ("s0", "s1")])
+        # (a silent server is still tried when there's nothing else)
+        got = play({"AnikotoTV": (0, "silent"), "AniZone": (0, None), "Miruro": (0, None)}, ["AnikotoTV"])
+        self.assertEqual((got["ok"], got["site"]), (True, "AnikotoTV"))
+
+    def test_a_video_the_player_sits_waiting_for_goes_through_the_app(self):
+        found = {"url": "https://cdn.test/v.m3u8", "headers": {}, "referer": "https://s.test/"}
+        s = mock.Mock(ended=False, index=0, pos=None, paused=False, stalled=False, stall_seen=0, start_at=90, item_id="i")
+        entry = {"key": "1:1", "path": found["url"], "web": True}
+        s.current.side_effect = lambda: entry
+        s.position.side_effect = lambda: s.pos
+        s.swap.side_effect = lambda e, at: entry.update(path=e["path"])
+        self.app.STALLED = 0.3
+        self.app._online_found[("i", "1:1")] = (SITE, found, time.time())
+        watching = threading.Thread(target=self.app._watch_stalls, args=(s,), daemon=True)
+        watching.start()
+        self.addCleanup(setattr, s, "ended", True)
+
+        def soon(what):
+            end = time.time() + 6
+            while not what() and time.time() < end:
+                time.sleep(0.05)
+            return what()
+        self.assertTrue(soon(lambda: s.swap.called))                        # (never started: from where it was to start)
+        self.assertEqual((s.swap.call_args[0][1], "/hls/" in entry["path"]), (90, True))
+        s.pos, entry["key"], entry["path"] = 700, "1:2", "https://cdn.test/2.m3u8"
+        self.app._online_found[("i", "1:2")] = (SITE, found, time.time())
+        time.sleep(1.2)
+        self.assertEqual(s.swap.call_count, 1)                                # (playing: left alone)
+        s.stalled, s.stall_seen = True, time.monotonic()
+        self.assertTrue(soon(lambda: s.swap.call_count == 2))
+        self.assertEqual(s.swap.call_args[0][1], 700)
+        entry["key"], s.pos, s.stalled = "1:3", None, False                   # (one still being looked for: waited for)
+        time.sleep(1.2)
+        self.assertEqual(s.swap.call_count, 2)
 
     def test_you_are_told_when_another_site_plays_it(self):
         item = self.app.store.add(series(title="FLCL"))

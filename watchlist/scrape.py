@@ -2066,6 +2066,55 @@ def refused(url, headers=None):
         return False                     # (slow or unreachable just now: not a refusal)
 
 
+def video_comes(url, headers=None, within=8):
+    """_video_comes, asked twice: one request left unanswered (it happens) isn't a dead server."""
+    return _video_comes(url, headers, within / 2) or _video_comes(url, headers, within / 2)
+
+
+def _video_comes(url, headers, within):
+    """Whether a video's server really sends it: the first piece of the playlist's best stream (or
+    the file's beginning), at least 128 KB of it - or all - in `within` seconds. A server that hands
+    out its playlist and then nothing keeps a player loading for ever."""
+    end = time.time() + within
+    h = {"User-Agent": (headers or {}).get("User-Agent") or UA,
+         **{k: v for k, v in (headers or {}).items() if k in ("Referer", "Origin", "Cookie") and v}}
+    try:
+        for depth in range(3):
+            # (a playlist doesn't always say so in its address: Miruro's)
+            named = depth or ".m3u8" in urllib.parse.unquote(url).lower() or "mpegurl" in url.lower()
+            body, final = _read_once(url, h, 4 * 1024 * 1024 if named else 64 * 1024, timeout=within)
+            if not body.lstrip(b"\xef\xbb\xbf \r\n").startswith(b"#EXTM3U"):
+                if named:
+                    return bool(body)                  # (not a playlist after all: the player sees)
+                break                                  # (the video itself)
+            lines = [x.strip() for x in body.decode("utf-8", "replace").splitlines() if x.strip()]
+            streams = [(int((re.search(r"[:,]BANDWIDTH=(\d+)", a) or [0, 0])[1]), b) for a, b in zip(lines, lines[1:])
+                       if a.startswith("#EXT-X-STREAM-INF") and not b.startswith("#")]
+            first = max(streams)[1] if streams else next((x for x in lines if not x.startswith("#")), "")
+            if not first:
+                return True
+            url = urllib.parse.urljoin(final, first)
+            if not streams:
+                break
+        got = 0
+        req = urllib.request.Request(safe_url(url), headers=dict(h, Range="bytes=0-262143"))
+        with urllib.request.urlopen(req, timeout=max(1, end - time.time()), context=metadata.ssl_context()) as r:
+            while got < 128 * 1024:
+                piece = r.read1(65536)
+                if not piece:
+                    return got > 0
+                got += len(piece)
+                if time.time() > end:
+                    return False
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code in (401, 403)            # (turned away: the player asks another way, and may be let in)
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
+        return False
+    except ValueError:
+        return True
+
+
 def hls_length(url, headers=None):
     """How long an HLS video is, in seconds (its first stream's pieces added up), or None."""
     if ".m3u8" not in urllib.parse.unquote(url).lower() and "mpegurl" not in url.lower():
@@ -3377,6 +3426,7 @@ class Scraper:
         one = bool(asked and (asked[2] or asked[0].startswith("click|")))      # (one server asked for by name)
         labelled = not one and auto_url == page_url and self._labelled_streams(page_url)
         anime = item.get("type") == "anime"
+        quiet = []                       # (videos whose server sends nothing just now: (server, video, version))
         auto_missed = False              # (the hidden browser found nothing on the page as it is)
         listed = []                      # (...and the servers it listed, the one it played last)
         if self._catcher() and (want == "sub" or auto_url != page_url) and not labelled and "auto" not in skip and not one:
@@ -3428,6 +3478,9 @@ class Scraper:
                 rest, playing = clicked_streams(got.get("servers") or [])
                 if playing and playing["id"] in skip and any(x["kind"] == playing["kind"] and x["id"] not in skip for x in rest):
                     self._here.missed_servers, got = got["servers"], None
+            if got and got.get("silent") and auto_url == page_url and len(got.get("servers") or []) > 1:
+                quiet.append((None, got, version))        # (kept: with nothing better, the player gets to try it)
+                self._here.missed_servers, got = got["servers"], None
             auto_missed = not got and switch is None and auto_url == page_url
             listed = [] if got else getattr(self._here, "missed_servers", [])
             if got:
@@ -3443,6 +3496,8 @@ class Scraper:
                     out["stream"] = out["stream"] or playing
                 out["qualities"] = got["qualities"] if "qualities" in got else [
                     {k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
+                if got.get("silent"):
+                    return self._with_quality(dict(out, silent=True), prefs)       # (not kept: looked for again)
                 videos = {k: v for k, v in (mem.get("videos") or {}).items()
                           if time.time() - v.get("at", 0) < VIDEO_FOR}
                 videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
@@ -3507,6 +3562,9 @@ class Scraper:
                     raise ScrapeError("the same video as the one that didn't play")
                 if got["url"] in (here["taken"] or ()):
                     raise ScrapeError("the same video another episode played - not this one's")
+                if got.get("silent"):
+                    quiet.append((x, got, ""))
+                    raise ScrapeError("its server sends no video just now")
                 return got, None
             except ScrapeError as e:
                 return None, e
@@ -3519,6 +3577,10 @@ class Scraper:
         pending = {}
 
         enough = threading.Event()
+
+        # (one that's pressed and gives nothing makes way in 10 seconds for the next of its kind)
+        tries = [dict(x, brief=True) if x and x.get("how") != "page" and any(y["kind"] == x["kind"] for y in tries[i + 1:]) else x
+                 for i, x in enumerate(tries)]
 
         def start(i):
             if pool and i < len(tries) and i not in pending:
@@ -3545,7 +3607,13 @@ class Scraper:
                     nxt += 1
                 elif not alive and nxt >= len(tries) and len(told) < len(tries):
                     break
-        for x, got, err in outcomes():
+        def ended():
+            """What came of them all; at the end, a video whose server was silent (better than none)."""
+            yield from outcomes()
+            if quiet:
+                x, got, version = quiet[0]
+                yield x or ({"id": f"switch:{version}", "label": version.title(), "kind": version} if version else None), got, None
+        for x, got, err in ended():
             if err is not None:
                 errors.append(f"{x['label'] if x else 'the page'}: {err}")
                 self._note(f"  {errors[-1]}")
@@ -3557,6 +3625,11 @@ class Scraper:
                 out["stream"] = out["stream"] or playing
             out["qualities"] = got["qualities"] if "qualities" in got else [
                 {k: q[k] for k in ("label", "height", "url")} for q in qualities(got["url"], out["headers"] | {"Referer": out["referer"]})]
+            if got.get("silent"):
+                enough.set()
+                if pool:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                return self._with_quality(dict(out, silent=True), prefs)
             videos = {k: v for k, v in (mem.get("videos") or {}).items() if time.time() - v.get("at", 0) < VIDEO_FOR}
             videos[cache_key] = {k: out[k] for k in ("url", "referer", "headers", "subtitle", "subtitles", "streams", "stream", "qualities")} | {"at": time.time()}
             self._remember(item["id"], site, videos=videos)
@@ -3721,6 +3794,8 @@ class Scraper:
                 click["quick"] = True                  # (a nicety: not worth the full half minute)
             if x.get("first"):
                 click["first"] = x["first"]
+            if x.get("brief"):
+                click["brief"] = True                  # (others to try: not waited half a minute for)
             if x.get("frame"):
                 click["frame"] = x["frame"]            # (a server listed in another site's player)
         from . import webtools
@@ -3790,7 +3865,8 @@ class Scraper:
                 finally:
                     _READS.cache = None
             return checks.submit(run)
-        with ThreadPoolExecutor(3) as checks:
+        with ThreadPoolExecutor(4) as checks:
+            comes = beside(video_comes, caught["url"], sent)
             turned = beside(refused, caught["url"], sent)
             lasts = beside(hls_length, caught["url"], sent)
             whole = beside(master_playlist, caught["url"], headers, caught.get("videos") or ())
@@ -3821,12 +3897,15 @@ class Scraper:
         subs_job.join(SUBS_WAIT)
         if subs_job.is_alive():
             self._note("  ...its subtitles are taking long: playing without waiting for them")
+        silent = not (comes.result() if same else video_comes(caught["url"], sent))
+        if silent:
+            self._note("  ...but no video comes from its server just now")
         subs = subs_found.get("subs") or []
         self._note(f"  ...its subtitles: {', '.join(x['label'] for x in subs) or 'none'}")
         return {"url": video, "referer": referer,
                 "headers": {k: v for k, v in headers.items() if k != "Referer"},
                 "subtitle": subs[0]["url"] if subs else "", "subtitles": subs, "servers": caught.get("servers") or [],
-                "qualities": found_qualities}
+                "qualities": found_qualities, **({"silent": True} if silent else {})}
 
     def episode_servers(self, found):
         """Every server of the episode's page found ([{"id", "label", "kind"}]): those found with it,

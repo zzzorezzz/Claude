@@ -208,7 +208,7 @@ class ServersTest(unittest.TestCase):
         item = dict(new_item("tv", {"source": "tmdb", "source_id": "tv/1396", "title": "Breaking Bad"}), format="series")
         page = "https://site.test/watch/tv/1396/1/1"
         with mock.patch.object(s, "episode_page", return_value=(page, {"url": "https://site.test/tv/1396"}, [])), \
-                mock.patch.object(scrape, "qualities", return_value=[]), \
+                mock.patch.object(scrape, "qualities", return_value=[]), mock.patch.object(scrape, "video_comes", return_value=True), \
                 mock.patch.object(scrape, "fetch", return_value=("", page)):
             got = s.resolve(site, item, 1, 1)
         s.catch.assert_called_once_with(page, click=None)

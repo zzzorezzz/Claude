@@ -261,6 +261,7 @@ class PageTest(unittest.TestCase):
         item = anime("A show", id="ra-dub")
         html = '<div data-type="sub"><a data-server-id="1">HD-1</a></div><div data-type="dub"><a data-server-id="2">HD-1</a></div>'
         with mock.patch.object(scraper, "episode_page", return_value=("https://site.test/watch/ep-1", {"url": "https://site.test/title"}, [])), \
+                mock.patch.object(scrape, "video_comes", return_value=True), \
                 mock.patch.object(scrape, "fetch", return_value=(html, "https://site.test/watch/ep-1")):
             got = scraper.resolve(site, item, 1, 1, stream="x:dub:HD-1")
         self.assertEqual(got["url"], "https://cdn.test/dub.m3u8")

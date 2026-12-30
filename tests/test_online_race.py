@@ -50,6 +50,18 @@ class OnlineRaceTest(unittest.TestCase):
         site, got = self.race({"a": (0.05, "not there"), "b": (0.2, {"url": "B"})})
         self.assertEqual(site["id"], "b")
 
+    def test_a_site_that_only_opens_in_the_browser_waits_for_one_with_a_video(self):
+        self.app.settings.update({"site_order": "fastest"})
+        self.assertEqual(self.race({"a": (0.05, {"url": ""}), "b": (0.4, {"url": "B"})})[0]["id"], "b")
+        self.assertEqual(self.race({"a": (0.05, {"url": ""}), "b": (0.1, "not there")})[0]["id"], "a")
+        self.app.settings.update({"site_order": "mine"})                  # (yours in order, and it's the first)
+        self.assertEqual(self.race({"a": (0.05, {"url": ""}), "b": (0.3, {"url": "B"})})[0]["id"], "a")
+
+    def test_a_server_that_sends_nothing_is_the_last_resort(self):
+        self.app.settings.update({"site_order": "fastest"})
+        self.assertEqual(self.race({"a": (0.05, {"url": "A", "silent": True}), "b": (0.4, {"url": "B"})})[0]["id"], "b")
+        self.assertEqual(self.race({"a": (0.05, {"url": "A", "silent": True}), "b": (0.1, "not there")})[0]["id"], "a")
+
     def test_nothing_anywhere_says_why(self):
         with self.assertRaises(OnlineError) as e:
             self.race({"a": (0.05, "not there"), "b": (0.05, "nor here")})

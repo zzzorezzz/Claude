@@ -1327,6 +1327,7 @@ def catch_video(url, timeout=30, click=None):
     found, got = [], threading.Event()
     click = learned_click(url, click)
     quick = bool(click and click.get("quick"))
+    brief = bool(click and click.get("brief"))
     opts = {"adblock": True, "click": click, "clean": _clean()}
     skip = _skip()
 
@@ -1363,6 +1364,7 @@ def catch_video(url, timeout=30, click=None):
                 if press_again(click, opts, videos()):
                     win.load_url(url)
                     deadline = time.time() + timeout
+                opts["brief"] = brief
                 if came_to_nothing(opts, videos(), deadline - timeout, quick):
                     break
                 if quick and no_such_button(opts, videos(), deadline - timeout):
@@ -1448,6 +1450,10 @@ def came_to_nothing(opts, found, since, quick=False):
         return not found
     if quick and opts.get("clicked_at"):
         return not found and time.time() > opts["clicked_at"] + 8
+    if opts.get("brief") and opts.get("clicked_at"):
+        return not found and time.time() > opts["clicked_at"] + 10           # (a server that's silent: the next one)
+    if opts.get("brief") and not opts.get("reloads") and time.time() > since + 15:
+        return not found
     return bool(opts.get("gave_up")) and not found and not opts.get("servers") and time.time() > since + 15
 
 

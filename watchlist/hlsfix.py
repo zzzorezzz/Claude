@@ -4,11 +4,16 @@ Some sites keep each piece (chunk) of a video on an image server, with a tiny pi
 bytes put in front of the video's own. A browser's player skips them; newer FFmpeg (the
 Mac's mpv) takes the piece for a picture and gives up. Such a video is played through the
 app itself: its playlists pointed at the app, each piece passed on without the picture.
+
+And videos whose server leaves a request unanswered now and then: the player waits on it for
+ever, where a browser's asks again. Through the app it's asked again after a few seconds, a piece
+that stopped half way carried on from there (App._watch_stalls puts a waiting video on it).
 """
 
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -46,6 +51,58 @@ def _open(url, headers, timeout=60):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout, context=metadata.ssl_context())
 
 
+ANSWER = 8               # seconds a server gets to send something before it's asked again
+PEEK = 4                 # ...and for a look at a video's first piece, before it plays
+
+
+def _open_again(url, headers, tries=4):
+    """_open, asked again when nothing comes for a few seconds (or the server's busy)."""
+    for n in range(tries):
+        try:
+            return _open(url, headers, timeout=ANSWER + 2 * n)
+        except urllib.error.HTTPError as e:
+            if n == tries - 1 or not (e.code == 429 or e.code >= 500):
+                raise
+            time.sleep(1 + n)
+        except (urllib.error.URLError, OSError):
+            if n == tries - 1:
+                raise
+
+
+def _rest(r, url, headers, done):
+    """The rest of an answer (`done` bytes of it read) as it comes; one that stops coming, or ends
+    too soon, is asked for again from where it was."""
+    def length(x):
+        n = getattr(x, "headers", None) and x.headers.get("Content-Length")
+        return int(n) if str(n or "").isdigit() else None
+    whole, failed = length(r), 0
+    try:
+        while True:
+            try:
+                more = r.read(65536)
+            except OSError:
+                more = None
+            if more:
+                done, failed = done + len(more), 0
+                yield more
+                continue
+            if more is not None and (whole is None or done >= whole):
+                return
+            failed += 1
+            if failed > 4:
+                raise OSError("the video's server stopped sending")
+            r.close()
+            r = _open_again(url, dict(headers, Range=f"bytes={done}-"))
+            skip = done if getattr(r, "status", 206) != 206 else 0       # (a server that only sends it from the start)
+            while skip > 0:
+                passed = r.read(min(65536, skip))
+                if not passed:
+                    break
+                skip -= len(passed)
+    finally:
+        r.close()
+
+
 def _uris(text):
     """The addresses a playlist points to (its lines, and URI="..." in its tags)."""
     for line in text.splitlines():
@@ -59,7 +116,7 @@ def _uris(text):
 def _first_piece(url, headers):
     """The first piece of a video's playlist (the first variant's, for a master playlist)."""
     for _ in range(3):
-        data, url = _got(url, headers)
+        data, url = _got(url, headers, timeout=PEEK)
         text = data.decode("utf-8", "replace")
         if not text.lstrip().startswith("#EXTM3U"):
             return None
@@ -74,6 +131,14 @@ def _first_piece(url, headers):
     return None
 
 
+def is_playlist(url, found_headers, referer):
+    """Whether an address that doesn't say so is a playlist (Miruro's): looked at."""
+    try:
+        return _get(url, _headers(found_headers, referer), limit=64, timeout=PEEK).lstrip().startswith(b"#EXTM3U")
+    except Exception:  # noqa: BLE001 - can't tell
+        return False
+
+
 def needs_fix(url, found_headers, referer):
     """Whether this video's pieces are dressed up as pictures (looked at once per server)."""
     if ".m3u8" not in url.lower():
@@ -86,7 +151,7 @@ def needs_fix(url, found_headers, referer):
     headers = _headers(found_headers, referer)
     try:
         piece = _first_piece(url, headers)
-        head = _get(piece, headers, limit=2048) if piece else b""
+        head = _get(piece, headers, limit=2048, timeout=PEEK) if piece else b""
     except Exception:  # noqa: BLE001 - can't tell: played as it is
         return False
     fix = head.startswith(PICTURES) and _sync(head) is not None
@@ -127,29 +192,29 @@ def open_piece(sid, url, base):
         s = _streams.get(sid)
     if not s:
         return None
-    r = _open(url, s["headers"])
-    try:
-        head = r.read(65536)
-        if head.lstrip()[:7] == b"#EXTM3U":
-            return _playlist(sid, getattr(r, "geturl", lambda: url)() or url, base, head + r.read())
-    except BaseException:
-        r.close()
-        raise
+    for n in range(3):
+        r = _open_again(url, s["headers"])
+        try:
+            head = r.read(65536)
+            if head.lstrip()[:7] == b"#EXTM3U":
+                return _playlist(sid, getattr(r, "geturl", lambda: url)() or url, base, head + r.read())
+            break
+        except OSError:                   # (it stopped coming: once more)
+            r.close()
+            if n == 2:
+                raise
+        except BaseException:
+            r.close()
+            raise
+    read = len(head)
     if head.startswith(PICTURES):
         start = _sync(head)
         if start is not None:
             head = head[start:]
 
     def chunks():
-        try:
-            yield head
-            while True:
-                more = r.read(65536)
-                if not more:
-                    return
-                yield more
-        finally:
-            r.close()
+        yield head
+        yield from _rest(r, url, s["headers"], read)
     return "video/mp2t", chunks()
 
 

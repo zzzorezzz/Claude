@@ -143,9 +143,10 @@ class RealPlayerEndsTest(unittest.TestCase):
         broken["on"] = True
         s.send(["seek", 40, "absolute"])
         end = time.time() + 12
-        while time.time() < end and not told:
+        ours = lambda: [a for a in told if a and str(a[0]).startswith("watchlist-early")]     # noqa: E731 - (uosc talks too)
+        while time.time() < end and not ours():
             time.sleep(0.2)
-        self.assertEqual(told, [["watchlist-early-end", "40"]])      # (the app gets it again, from 0:40)
+        self.assertEqual(ours(), [["watchlist-early-end", "40"]])      # (the app gets it again, from 0:40)
         self.assertEqual((s.current()["key"], finished), ("1:1", []))  # (not the next one, not watched)
 
 

@@ -56,6 +56,60 @@ def _english(path):
 # Public Syncplay servers, tried in order by "Find a working server".
 
 
+class _Finds:
+    """An episode being looked for on several sites at once: what each came back with."""
+
+    def __init__(self, sites):
+        self.sites, self.results, self.cond, self.used = list(sites), {}, threading.Condition(), set()
+        self.stops = {site["id"]: threading.Event() for site in self.sites}
+
+    def put(self, site, got):
+        with self.cond:
+            self.results[site["id"]] = got
+            self.cond.notify_all()
+
+    def has(self, site_id, silent=False):
+        """Whether a site has it - with a server that really sends it, unless `silent` is fine too
+        (or only a page to open in the browser)."""
+        got = self.results.get(site_id)
+        return bool(got) and got[0] == "ok" and site_id not in self.used and (
+            silent or bool(got[1].get("url") and not got[1].get("silent")))
+
+    def ready(self):
+        return any(self.has(x["id"]) for x in self.sites)
+
+    def going(self):
+        return any(x["id"] not in self.results and not self.stops[x["id"]].is_set() for x in self.sites)
+
+    def take(self, silent=False):
+        """(site, found) of the first in order that has it, once; None when none does (yet)."""
+        with self.cond:
+            for x in self.sites:
+                if self.has(x["id"], silent) and self.results[x["id"]][1].get("url"):
+                    self.used.add(x["id"])
+                    return x, self.results[x["id"]][1]
+        return None
+
+    def stop(self):
+        for stop in self.stops.values():
+            stop.set()
+        with self.cond:
+            self.cond.notify_all()
+
+    def why_none(self):
+        errors, choices, page = [], None, ""
+        for site in self.sites:
+            got = self.results.get(site["id"])
+            if not got or got[0] != "error":
+                continue
+            e = got[1]
+            errors.append(f"{site['name']}: {e}")
+            page = page or getattr(e, "page", "")
+            if getattr(e, "choices", None) and choices is None:
+                choices = {"site": site["id"], "site_name": site["name"], "choices": e.choices, "question": str(e)}
+        return OnlineError("; ".join(errors) or "none of your sites had it in time", choices, page)
+
+
 class OnlineError(Exception):
     """No video site played an episode: why, the titles to pick from (when the match was
     unclear: {"site", "site_name", "choices", "question"}), and a page to open instead."""
@@ -127,6 +181,7 @@ class App:
         self._related = read_json(self._related_path, {})
         self._covers_path = self._related_path.with_name("covers.json")
         self._covers_lock = threading.Lock()
+        self._racing = threading.local()     # .kept: a play's own list of sites still being searched (_online_race)
         self._related_lock = threading.Lock()
         self.anime_index = discover.AnimeIndex(self.data_dir / "anime_index.json")
         self.torrents = torrents_mod.Torrents(self, self.data_dir)
@@ -2128,6 +2183,50 @@ class App:
         return {"ok": True, "player": "vlc", "file": Path(path).name, "queued": len(entries) - 1 - first,
                 "resumed_at": start, "note": note}
 
+    STALLED = 7         # seconds a site's video may sit waiting before it's asked for through the app
+
+    def _relayed(self, found):
+        return hlsfix.local_url(f"http://127.0.0.1:{self.torrents.port}/hls/{self.torrents.token}",
+                                found["url"], found.get("headers"), found.get("referer"))
+
+    def _watch_stalls(self, session):
+        """A site's video the player sits waiting for - at its start or in the middle: its server left
+        a request unanswered, and the player never asks again. The same video from where it was,
+        through the app, which does (hlsfix.py). Still waiting then: found again (_early_end)."""
+        helped, since, seen = {}, time.time(), None
+        places = {(session.current() or {}).get("key"): session.start_at}       # (where each is, or is to start)
+        while not session.ended:
+            time.sleep(0.5)
+            entry = session.current() or {}
+            key = entry.get("key")
+            got = self._online_found.get((session.item_id, key))
+            now = (session.index, entry.get("path"), session.pos is None, got and got[2])
+            if now != seen or session.paused or not got or not (entry.get("web") or entry.get("online")):
+                seen, since = now, time.time()          # (another file, one still being found, paused: from here)
+                continue
+            if session.pos is not None:
+                places[key] = session.position()
+                if not session.stalled:
+                    since = time.time()
+                    continue
+                waited = time.monotonic() - session.stall_seen
+            else:
+                waited = time.time() - since
+            url = got[1].get("url") or ""
+            if key not in helped:
+                if waited > self.STALLED and url.startswith("http"):
+                    helped[key] = time.time()
+                    listing = ".m3u8" in url.lower() or "mpegurl" in url.lower() or hlsfix.is_playlist(url, got[1].get("headers"), got[1].get("referer"))
+                    session.swap(dict(entry, path=self._relayed(got[1]) if listing else url),
+                                 places.get(key) or 0)
+            elif waited > 25 and time.time() - helped[key] > (60 if session.pos is not None else 20) \
+                    and not getattr(session, "starting", False):      # (the first one's start is play_scraped's to watch)
+                helped[key] = time.time()
+                if session.pos is not None:
+                    self._early_end(session, session.position() or 0)
+                else:
+                    self._open_failed(session, session.index)
+
     def _session(self, mpv, item, entries, start=0, extra=(), first=0, playlist=False):
         web = next((e for e in entries if e.get("web")), None)
         if web:
@@ -2155,6 +2254,7 @@ class App:
         if web:
             # (what every file of the player is asked for with: the first site video's page)
             headers = web.get("headers") or {}
+            threading.Thread(target=self._watch_stalls, args=(session,), daemon=True).start()
             session.web_headers = {"Referer": web.get("referer") or "",
                                    **{k: headers[k] for k in ("Origin", "Cookie") if headers.get(k)}}
         session.listeners.append(self._player_message)
@@ -3110,7 +3210,7 @@ class App:
             # (only from the site that comes first for it now: the one asked for, the one you
             # chose for this episode or the title - not one found on another site before)
             order = [x["id"] for x in self._online_order(self.store.get(item["id"]), key, prefer) if x["id"] not in skip]
-            if got and not pin and time.time() - got[2] < self.FOUND_FOR and order and got[0]["id"] == order[0] \
+            if got and not pin and not got[1].get("silent") and time.time() - got[2] < self.FOUND_FOR and order and got[0]["id"] == order[0] \
                     and (not track or ((got[1].get("stream") or {}).get("kind") or "sub") == track):
                 return got[0], got[1]
             with self._lock:
@@ -3146,8 +3246,9 @@ class App:
             sites = sites[:1]                 # (a title you picked on that site: only there)
         chosen = prefer or (item.get("online_site_eps") or {}).get(key) or item.get("online_site") \
             or (item.get("keep_site") and (item.get("online_links") or {}).get(key))
-        if len(sites) > 1 and not chosen and not pin:
-            return self._online_race(item, key, season, episode, track, sites, fresh)
+        if len(sites) > 1 and not pin and not (chosen and getattr(webtools._here, "background", False)):
+            # (looked for in the background, the site you chose is given its time)
+            return self._online_race(item, key, season, episode, track, sites, fresh, chosen=bool(chosen))
         for site in sites:
             try:
                 found = self.scraper.resolve(site, item, season, episode, pin=pin, track=track, fresh=fresh)
@@ -3170,69 +3271,119 @@ class App:
             return site, dict(found, instead=instead) if instead and site is not sites[0] else found
         raise OnlineError("; ".join(errors) or "no video site in Settings has it", choices, page)
 
-    RACE_WAIT = 90       # seconds the first site gets, once another has the video ("mine" in Settings)
+    LOOK_LATE = 8        # seconds the site you chose looks alone, before your others are searched too
+    CHOSEN_WAIT = 8      # ...and it still gets, once one of them has the video
+    START_WAIT = 15      # seconds a video gets to start, when another site has it ready
 
-    def _online_race(self, item, key, season, episode, track, sites, fresh=False):
-        """No site chosen for it: every site searched at once. The first in order is played if
-        it has the video; another that has it already is played if the first takes more than
-        RACE_WAIT seconds longer (or doesn't have it). Only one is ever played."""
-        results, cond = {}, threading.Condition()
-        stops = {site["id"]: threading.Event() for site in sites}
+    def _look_on(self, item, season, episode, track, sites, fresh=False, late=0, after=None):
+        """An episode looked for on several sites at once (_Finds). `late`: those after `after` only
+        begin that many seconds later, or once that one hasn't got it (`after` None: all of them)."""
+        finds = _Finds(sites)
 
         def search(site):
+            if late and site["id"] != after:
+                with finds.cond:
+                    finds.cond.wait_for(lambda: finds.stops[site["id"]].is_set() or (after in finds.results
+                                        and finds.results[after][0] == "error"), late)
+                if finds.stops[site["id"]].is_set():
+                    return finds.put(site, ("error", scrape.ScrapeError("not looked for")))
             try:
                 got = ("ok", self.scraper.resolve(site, item, season, episode, track=track, fresh=fresh))
             except scrape.ScrapeError as e:
                 got = ("error", e)
             except Exception as e:  # noqa: BLE001 - one site's trouble isn't the others'
                 got = ("error", scrape.ScrapeError(str(e)))
-            with cond:
-                results[site["id"]] = got
-                cond.notify_all()
+            finds.put(site, got)
         for site in sites:
-            threading.Thread(target=webtools.carried(search, stops[site["id"]]), args=(site,), daemon=True).start()
+            threading.Thread(target=webtools.carried(search, finds.stops[site["id"]]), args=(site,), daemon=True).start()
+        return finds
+
+    RACE_WAIT = 90       # seconds the first site gets, once another has the video ("mine" in Settings)
+
+    def _online_race(self, item, key, season, episode, track, sites, fresh=False, chosen=False):
+        """Every site searched at once. The first in order is played if it has the video; another
+        that has it already is played if the first takes more than RACE_WAIT seconds longer (or
+        doesn't have it). Only one is ever played. `chosen`: the first is the site you chose - the
+        others only join in when it's slow, or hasn't got it. A site whose server sends no video
+        just now only counts when no other has it."""
+        finds = self._look_on(item, season, episode, track, sites, fresh, late=self.LOOK_LATE if chosen else 0, after=sites[0]["id"])
+        results, cond = finds.results, finds.cond
         first, other_since, deadline = sites[0]["id"], None, time.time() + 240
         # (Settings → Your own sites: whichever finds it first, or yours in order - the first
         # waited for while it's still looking, up to a minute and a half)
-        wait = self.RACE_WAIT if self.settings.get().get("site_order") == "mine" else 0
+        wait = self.CHOSEN_WAIT if chosen else self.RACE_WAIT if self.settings.get().get("site_order") == "mine" else 0
         winner = None
         with cond:
             while winner is None and time.time() < deadline:
+                everyone = len(results) == len(sites)
+                found = [x for x in sites if finds.has(x["id"])]
+                last = everyone and not found         # (no video coming from any: the first that at least has it)
+                if last:
+                    found = [x for x in sites if finds.has(x["id"], silent=True)]
                 head = results.get(first)
-                found = [x for x in sites if (results.get(x["id"]) or ("",))[0] == "ok"]
-                if head and head[0] == "ok":
+                if finds.has(first, silent=last) or (wait and head and head[0] == "ok" and not head[1].get("url")):
                     winner = sites[0]
                 elif found and wait == 0:
                     winner = next((x for x in sites if x in found), found[0])     # (the first to have it)
                 elif found and (head is not None or (other_since and time.time() - other_since >= wait)):
                     winner = found[0]
-                elif len(results) == len(sites):
+                elif everyone:
                     break
                 else:
                     if found and other_since is None:
                         other_since = time.time()
                     cond.wait(0.25)
-        for sid, stop in stops.items():
-            if winner is None or sid != winner["id"]:
-                stop.set()                   # (their hidden pages close: the next episode's need them)
+        kept = getattr(self._racing, "kept", None)
+        if winner is not None and kept is not None:
+            finds.used.add(winner["id"])
+            kept.append(finds)               # (play_scraped: they look on until this one really plays)
+        else:
+            finds.stop()                     # (their hidden pages close: the next episode's need them)
         if winner is not None:
             got = results[winner["id"]][1]
             self._online_linked(item, key, winner)
             head = results.get(first)
-            if wait and winner["id"] != first and head and head[0] == "error":       # (yours in order: the first hadn't)
-                got = dict(got, instead={"site": sites[0]["name"], "missing": getattr(head[1], "missing", "")})
+            if wait and winner["id"] != first:       # (the site you chose, or the first of yours in order, isn't it)
+                missing = "slow" if not head else getattr(head[1], "missing", "") if head[0] == "error" else ""
+                got = dict(got, instead={"site": sites[0]["name"], "missing": missing})
             return winner, got
-        errors, choices, page = [], None, ""
-        for site in sites:
-            got = results.get(site["id"])
-            if not got or got[0] != "error":
-                continue
-            e = got[1]
-            errors.append(f"{site['name']}: {e}")
-            page = page or getattr(e, "page", "")
-            if getattr(e, "choices", None) and choices is None:
-                choices = {"site": site["id"], "site_name": site["name"], "choices": e.choices, "question": str(e)}
-        raise OnlineError("; ".join(errors) or "none of your sites had it in time", choices, page)
+        raise finds.why_none()
+
+    def _next_find(self, item, site, season, episode, track, streams, elsewhere, over):
+        """What plays instead of a video that wouldn't start: a site that has it ready, else whichever
+        is first of this site's next server and your other sites. (site, found), or None."""
+        ready = elsewhere.take()
+        if ready:
+            return ready
+        same, stop = {}, threading.Event()
+
+        def server():
+            try:
+                same["got"] = self.scraper.resolve(site, item, season, episode, track=track, skip=tuple(streams))
+            except Exception:  # noqa: BLE001 - this site has no more of them
+                same["got"] = None
+            with elsewhere.cond:
+                elsewhere.cond.notify_all()
+        if streams and len(streams) < 4:
+            threading.Thread(target=webtools.carried(server, stop), daemon=True).start()
+        else:
+            same["got"] = None
+        deadline = time.time() + 120
+        try:
+            while time.time() < deadline and not over():
+                ready = elsewhere.take()
+                if ready:
+                    return ready
+                got = same.get("got")
+                if got and (not got.get("silent") or not elsewhere.going()):
+                    return site, got
+                if "got" in same and not elsewhere.going():
+                    return elsewhere.take(silent=True)
+                with elsewhere.cond:
+                    elsewhere.cond.wait(0.25)
+        finally:
+            stop.set()
+        return None
 
     def _online_linked(self, item, key, site):
         """One link per episode: the site that played it. A link to another site goes."""
@@ -3283,6 +3434,7 @@ class App:
         if not was or was["site"] == site["name"]:
             return ""
         why = {"title": f"{was['site']} doesn't have {item['title']}",
+               "slow": f"{was['site']} was taking too long",
                "episode": f"{was['site']} doesn't have this episode"}.get(was["missing"]) or f"{was['site']} couldn't play it just now"
         return f"{why} - playing it from {site['name']} instead"
 
@@ -3318,6 +3470,18 @@ class App:
             """Another play was asked for meanwhile (this title's or another's): that one opens."""
             return (run and self._scrape_runs.get(item["id"]) != run) or self._play_seq != seq
         gone = {"ok": False, "superseded": True, "error": "skipped"}
+        kept = self._racing.kept = []        # (the other sites, still looking until this one plays)
+        try:
+            return self._play_found(item, body, season, episode, key, track, kept_track, over, gone, kept)
+        finally:
+            self._racing.kept = None
+            for finds in kept:
+                finds.stop()
+
+    def _play_found(self, item, body, season, episode, key, track, kept_track, over, gone, kept):
+        """play_scraped, once it's known what to play: found, opened - and if it doesn't start, the
+        next server or site that has it."""
+        series = item["format"] == "series"
         try:
             where = {"prefer": str(body.get("site") or ""), "pin": str(body.get("entry") or "")}
             try:
@@ -3387,7 +3551,12 @@ class App:
             self.open_link(found["page"])
             self.store.update(item["id"], patch)
             return dict(result, player="browser")
-        tried, refreshed, skip, streams = [], False, [], []
+        tried, refreshed, streams = [], False, []
+        if not kept and not body.get("entry"):
+            # (found ahead of time, or on the site it's kept to: the others only look if it doesn't start)
+            others = [x for x in self._online_order(item, key) if x["id"] != site["id"] and x.get("open") != "browser"]
+            kept.append(self._look_on(item, season, episode, track, others, late=5))
+        elsewhere = kept[0] if kept else _Finds([])
         while True:
             entries, first = self._online_playlist(item, site, entry)
             session = self._session(mpv, item, entries, start, ["--pause"] if hold else (), first=first, playlist=series)
@@ -3396,50 +3565,45 @@ class App:
                     return gone
                 self.player.play(session)
             self._online_found[(item["id"], key)] = (site, found, time.time())
-            started, why = self._web_started(session)
+            started, why = self._web_started(session, ready=elsewhere.ready)
             if started:
                 break
             if session.closed_by_you() or over():
                 return gone                  # (closed while it loaded: that's that, not the next server)
             if not session.ended:
                 session.stop()               # (not left loading behind the next server - or a "couldn't play it")
-            got = None
-            if found.get("cached") and not refreshed:
+            got, was = None, found.get("instead") or {"site": site["name"], "missing": ""}
+            if found.get("cached") and not refreshed and not elsewhere.ready():
                 refreshed = True             # a video found earlier whose address ran out: found again
                 try:
-                    got = self.scraper.resolve(site, item, season, episode, track=track, fresh=True)
+                    got = site, self.scraper.resolve(site, item, season, episode, track=track, fresh=True)
                 except scrape.ScrapeError:
                     pass
-            else:
+            if not got:
                 label = (found.get("stream") or {}).get("label") or site["name"]
                 tried.append(f"{label}: {why}")
-                if len(tried) >= 4:
-                    return dict(result, ok=False, error="the player couldn't play it - " + "; ".join(tried), tried=tried)
                 if found.get("stream"):
-                    # The site's next server first (like trying it by hand)...
                     streams.append(found["stream"]["id"])
-                    try:
-                        got = self.scraper.resolve(site, item, season, episode, track=track, skip=tuple(streams))
-                    except scrape.ScrapeError:
-                        pass
-            if got:
-                found = got
-                self._online_found[(item["id"], key)] = (site, found, time.time())
-            else:
+                got = self._next_find(item, site, season, episode, track, streams, elsewhere, over) if len(tried) < 6 else None
+                if over():
+                    return gone
+            if not got:
                 self._online_found.pop((item["id"], key), None)
-                # ...then the next site.
-                was = found.get("instead") or {"site": site["name"], "missing": ""}
-                skip.append(site["id"])
+                e = elsewhere.why_none()
+                return dict(result, ok=False, error="; ".join(["the player couldn't play it - " + "; ".join(tried)]
+                                                              + ([str(e)] if elsewhere.sites else [])), tried=tried, choices=e.choices)
+            if got[0]["id"] != site["id"]:
                 streams = []
-                try:
-                    site, found = self._online_find(item, season, episode, track=track, skip=skip)
-                except OnlineError as e:
-                    return dict(result, ok=False, error="; ".join(tried + [str(e)]), tried=tried, choices=e.choices)
+                self._online_linked(item, key, got[0])
+            site, found = got
+            if site["name"] != was["site"]:
                 found = dict(found, instead=was)
-                result["instead"] = self._instead(item, found, site)
+            result["instead"] = self._instead(item, found, site)
+            self._online_found[(item["id"], key)] = (site, found, time.time())
             entry = self._web_entry(item, site, key, found)
             result.update(site=site["name"], site_id=site["id"], entry=found["entry"], page=found["page"],
                           stream=found.get("stream"))
+        elsewhere.stop()                     # (it plays: their hidden pages close, the next episode's need them)
         if hosting:
             hosting.attach(session, hold=hold)
             self._party_now(hosting, entry)
@@ -3988,13 +4152,14 @@ class App:
         return f"http://127.0.0.1:{self.torrents.port}/subs/{self.torrents.token}/{sid}.{kind if kind in ('srt', 'ass') else 'vtt'}"
 
     @staticmethod
-    def _web_started(session, wait=25):
+    def _web_started(session, wait=25, ready=None):
         """(True, "") once a video from a site plays; (False, why) when the player closed without
         playing, moved on to the next episode because this one couldn't be opened, or still hasn't
         started after `wait` seconds (a server turning its pieces away - "too many requests" -
         never starts: the next server is tried, as a person would)."""
-        first = session.index
-        deadline = time.time() + wait
+        first, begun = session.index, time.time()
+        deadline = begun + wait
+        # (`ready`: whether another site has it by now - this one isn't waited for so long then)
         # (watched here: an episode not opening is this one's to handle - and stays so when it
         # didn't start: that player is closed, the next server tried instead)
         session.starting = True
@@ -4006,6 +4171,8 @@ class App:
                 return True, ""
             if session.ended:
                 return False, player.why_it_stopped(session) or "the stream refused to play"
+            if ready and time.time() - begun > App.START_WAIT and ready():
+                return False, f"it didn't start in {App.START_WAIT} seconds"         # (another site has it: that one)
             time.sleep(0.25)
         return False, f"it didn't start in {wait} seconds"
 

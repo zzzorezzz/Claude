@@ -1,5 +1,13 @@
 # Notes: where we left off, and how the builds work
 
+## Round 1.6.2 (2026-12-30): an episode that only loads
+
+Docs: `dist/1.6.2/`. Tests: in `tests/test_round19.py`.
+
+- **Unanswered requests**: AnikotoTV's CDNs leave one now and then; mpv's curl backend never asks again (`--network-timeout` doesn't help - tried; `--curl-enabled=no` plays nothing). `App._watch_stalls` (a thread per session with a site's video): waiting for `STALLED` 7 s -> `session.swap` to the relay (`hlsfix.local_url`), which asks again (`_open_again`, `_rest` carries a piece on with Range); 25 s more -> `_early_end`. Playlist entries still being found (`/online/`) don't count: only once `_online_found` has them.
+- **A server that sends nothing**: `scrape.video_comes` (first piece of the best stream, twice 4 s; 401/403 count as coming) in `_check_caught` -> `silent`: other servers first, kept as the last resort (`quiet`), never remembered, not reused by `_episode_video`. `brief` presses give way after 10 s when another of the same kind follows.
+- **Other sites**: `_Finds` / `_look_on` (several sites searched, `late`), `_online_race(chosen=)` (your chosen site alone for `LOOK_LATE` 8 s; background look-ups still go in order), `_racing.kept` (play_scraped keeps the race going until `_web_started`), `_next_find` (a site that has it, else whichever is first of this site's next server and the others). `_web_started(ready=)` gives up after `START_WAIT` 15 s when another is ready.
+
 ## Round 1.6.1 (2026-12-30): what the user found trying 1.6
 
 Docs: `dist/1.6.1/`. Tests: in `tests/test_round19.py`.

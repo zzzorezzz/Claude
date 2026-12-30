@@ -658,6 +658,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 if webtools.press_again(click, opts, videos()):
                     page.go(url)
                     deadline = time.time() + timeout
+                opts["brief"] = bool(click and click.get("brief"))
                 if webtools.came_to_nothing(opts, videos(), deadline - timeout, quick):
                     break
                 if quick and webtools.no_such_button(opts, videos(), deadline - timeout):
