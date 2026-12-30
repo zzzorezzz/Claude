@@ -405,18 +405,24 @@ async function savedRefresh() {
   if (!box) { deviceDownloadsButton(); return; }       // (the list isn't open: the home page's button)
   const files = await savedList();
   const word = { preparing: 'Getting it ready on the computer', saving: 'Saving', paused: 'Stopped', failed: "Couldn't save it", done: 'Saved' };
-  box.innerHTML = files.length ? files.map((f) => {
-    const pct = f.state === 'preparing' ? f.progress : f.size ? (f.got || 0) / f.size : 0;
+  const part = (f) => Math.round((f.state === 'preparing' ? f.progress : f.size ? (f.got || 0) / f.size : 0) * 100);
+  setHTML(box, files.length ? files.map((f) => {
     return `<div class="saved-row" data-state="${f.state}">
       <div class="saved-what"><b>${esc(f.title || '')}</b>${f.label && f.label !== f.title ? ` <span class="muted">${esc(f.label)}</span>` : ''}
-        <div class="small ${f.state === 'failed' || f.state === 'paused' ? 'bad' : 'muted'}">${word[f.state] || f.state}${f.state === 'done' ? '' : ` ${Math.round(pct * 100)}%`}
+        <div class="small ${f.state === 'failed' || f.state === 'paused' ? 'bad' : 'muted'}">${word[f.state] || f.state}${f.state === 'done' ? '' : ` <span data-pct="${f.id}"></span>`}
           ${f.size ? ` · ${fmtSize(f.size)}` : ''}${f.how && f.how !== 'as it is' ? ` · ${esc(f.how)}` : ''}${f.error ? ` · ${esc(f.error)}` : ''}</div>
-        ${f.state !== 'done' && f.state !== 'failed' ? `<div class="saved-bar"><i style="width:${Math.round(pct * 100)}%"></i></div>` : ''}</div>
+        ${f.state !== 'done' && f.state !== 'failed' ? `<div class="saved-bar"><i data-bar="${f.id}"></i></div>` : ''}</div>
       <div class="saved-btns">${f.state === 'done' ? `<button class="btn btn-white btn-sm" data-saved="play" data-id="${f.id}">▶ Play</button>` : ''}
         ${f.state === 'paused' ? `<button class="btn btn-ghost btn-sm" data-saved="retry" data-id="${f.id}">Carry on</button>` : ''}
         ${f.state === 'failed' ? `<button class="btn btn-ghost btn-sm" data-saved="again" data-id="${f.id}">Try again</button>` : ''}
         <button class="btn btn-ghost btn-sm" data-saved="delete" data-id="${f.id}" aria-label="Delete">🗑</button></div></div>`;
-  }).join('') : `<p class="muted">Nothing is downloaded to this ${deviceWord()}.</p>`;
+  }).join('') : `<p class="muted">Nothing is downloaded to this ${deviceWord()}.</p>`);
+  // (how far, in place: the buttons beside it stay as they are under a finger)
+  files.forEach((f) => {
+    const t = box.querySelector(`[data-pct="${f.id}"]`), b = box.querySelector(`[data-bar="${f.id}"]`);
+    if (t) t.textContent = `${part(f)}%`;
+    if (b) b.style.width = `${part(f)}%`;
+  });
   const used = files.reduce((n, f) => n + (f.got || 0), 0);
   let free = '';
   try { const est = await navigator.storage.estimate(); if (est.quota) free = ` · about ${fmtSize(Math.max(0, est.quota - est.usage))} more can be kept`; } catch { /* fine */ }

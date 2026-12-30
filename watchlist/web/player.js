@@ -123,7 +123,9 @@ async function wpLoad(index, at = 0, { paused = false, reload = false, convert =
   s.index = index;
   s.media = null;                                    // (no position told for it until it's open)
   s.pendingSeek = null;
+  s.seekSeq = (s.seekSeq || 0) + 1;
   s.upnextShown = false;
+  wpQ('.wp-upnext').dataset.cancel = '';             // (Cancel was for the episode before)
   wpQ('.wp-upnext').classList.add('hidden');
   wpHideError();
   const e = s.entries[index] || {};
@@ -272,15 +274,21 @@ function wpSeekableEnd() {
 }
 
 async function wpSeekRel(rel) {
-  const v = wpV();
+  const v = wpV(), s = WP.s, media = s?.media;
+  if (!s) return false;
+  // (only the newest seek counts, and only in the video it was made in)
+  const seq = s.seekSeq = (s.seekSeq || 0) + 1;
+  const mine = () => WP.s === s && s.media === media && s.seekSeq === seq;
   // A video still being made: wait for it to get there (a few seconds for a file on the PC).
   const until = Date.now() + 45000;
-  while (rel > wpSeekableEnd() + 0.5 && Date.now() < until && WP.s) {
+  while (rel > wpSeekableEnd() + 0.5 && Date.now() < until && mine()) {
     wpLoading('Getting there…');
     await new Promise((r) => setTimeout(r, 700));
   }
+  if (!mine()) return false;
   wpLoading(false);
   v.currentTime = Math.min(rel, Math.max(0, wpSeekableEnd() - 0.2) || rel);
+  return true;
 }
 
 async function wpSeek(t) {
@@ -288,16 +296,22 @@ async function wpSeek(t) {
   if (!s || !s.media) return;
   t = Math.max(0, Math.min(t, (wpTotal() || t) - 1));
   const rel = t - s.offset;
+  const media = s.media;
+  const seq = s.seekSeq = (s.seekSeq || 0) + 1;        // (one still waiting to get somewhere is called off)
+  if (s.pendingSeek != null) { s.pendingSeek = null; wpLoading(false); }
   if (rel >= 0 && rel <= wpSeekableEnd() + 2) { wpV().currentTime = rel; wpReport(true); return; }
   if (s.media.how === 'site' || s.media.how === 'direct') { wpV().currentTime = Math.max(0, rel); return; }
   // While it gets there, that's where it is (a watch party mustn't take the old place for a seek back).
   s.pendingSeek = t;
   wpLoading('Getting there…');
   let r;
-  try { r = await api('POST', `/api/web/${s.sid}/seek`, { t, caps: wpCaps(), quality: s.quality || undefined, burn: s.burn ?? undefined }); } catch (err) { s.pendingSeek = null; wpError(err.message, true); return; }
-  if (r.restart) { wpAttach(r, t, wpV().paused); return; }
-  await wpSeekRel(rel);
-  s.pendingSeek = null;
+  try { r = await api('POST', `/api/web/${s.sid}/seek`, { t, caps: wpCaps(), quality: s.quality || undefined, burn: s.burn ?? undefined }); } catch (err) {
+    if (WP.s !== s || s.media !== media || s.seekSeq !== seq) return;
+    s.pendingSeek = null; wpError(err.message, true); return;
+  }
+  if (WP.s !== s || s.media !== media || (s.seekSeq !== seq && !r.restart)) return;
+  if (r.restart) { wpAttach(r, s.pendingSeek ?? t, wpV().paused); return; }
+  if (await wpSeekRel(rel)) s.pendingSeek = null;
 }
 
 // ---- telling the PC (and hearing from it)
@@ -649,11 +663,9 @@ async function wpClose(already, which) {
   s.closing = true;
   wpSavedWatched(s);
   const v = wpV();
-  if (!already && !s.launch.offline) {
-    try { await api('POST', `/api/web/${s.sid}/state`, { index: s.index, pos: s.media ? wpNow() : null, dur: wpTotal() || null, paused: true, closed: true }); } catch { /* it's closing anyway */ }
-  }
-  clearTimeout(s.subTimer);
-  if (WP.s !== s) return;                  // (opened again while this one closed: that one stays)
+  const told = already || s.launch.offline ? null
+    : { index: s.index, pos: s.pendingSeek ?? (s.media ? wpNow() : null), dur: wpTotal() || null, paused: true, closed: true };
+  v.pause();
   clearInterval(WP.tick);
   clearTimeout(s.subTimer);
   try { WP.events?.close(); } catch { /* gone */ }
@@ -665,6 +677,7 @@ async function wpClose(already, which) {
   WP.s = null;
   v.removeAttribute('poster');
   if (s.launch.offline) { if (typeof showUnreachable === 'function') showUnreachable(); return; }
+  if (told) await Promise.race([api('POST', `/api/web/${s.sid}/state`, told).catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
   if (typeof reload === 'function') reload().catch(() => {});
 }
 
@@ -862,7 +875,7 @@ function wpWire(el) {
     }
   });
   document.addEventListener('keydown', (ev) => {
-    if (!WP.s || WP.el.classList.contains('hidden') || ev.target.closest('input, textarea')) return;
+    if (!WP.s || WP.el.classList.contains('hidden') || ev.target.closest('input:not(.wp-seek), textarea')) return;
     // (a letter the same with Shift or Caps Lock on)
     const e = { key: ev.key.length === 1 ? ev.key.toLowerCase() : ev.key, preventDefault: () => ev.preventDefault() };
     if (e.key === ' ' || e.key === 'k') { e.preventDefault(); if (v.paused) v.play(); else v.pause(); }

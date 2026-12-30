@@ -69,6 +69,15 @@ function partyGuestNote(text) {
   });
 }
 
+// Something asked for every second or so while it goes on: asked again a few times when it
+// doesn't answer (a moment's Wi-Fi blip), the error only then.
+async function again(ask, tries = 5) {
+  for (let n = 1; ; n++) {
+    try { return await ask(); } catch (e) { if (n >= tries || e.status === 404) throw e; }
+    await new Promise((r) => setTimeout(r, 700 * n));
+  }
+}
+
 async function api(method, path, body) {
   const opts = { method, headers: { 'X-Watchlist': '1' } };
   if (body !== undefined) {
@@ -96,6 +105,7 @@ async function api(method, path, body) {
   if (!res.ok) {
     const err = new Error(data.error || `request failed (${res.status})`);
     err.code = data.code || '';
+    err.status = res.status;
     if (err.code === 'unpaired') {
       showPairing();                           // (a phone that isn't connected yet, or was removed)
       err.shown = true;
@@ -445,6 +455,12 @@ const hashText = (text) => {
 };
 
 function setView(view, html) {
+  if (view._html === html) return;                  // (nothing changed: nothing moves)
+  view._html = html;
+  const rowName = (track) => track.closest('.row')?.querySelector('h2')?.textContent || '';
+  const scrolled = new Map([...view.querySelectorAll('.row-track')].filter((t) => t.scrollLeft).map((t) => [rowName(t), t.scrollLeft]));
+  const active = view.contains(document.activeElement) ? document.activeElement.closest('.card') : null;
+  const focused = active && { id: active.dataset.id, row: rowName(active) };
   const old = new Map();
   view.querySelectorAll('.card[data-sig]').forEach((el) => {
     const list = old.get(el.dataset.sig) || [];
@@ -456,14 +472,25 @@ function setView(view, html) {
   let fresh = 0;
   tpl.content.querySelectorAll('.card[data-sig]').forEach((el) => {
     const keep = old.get(el.dataset.sig)?.shift();
-    if (keep) el.replaceWith(keep);
+    if (keep) { keep.classList.remove('enter'); el.replaceWith(keep); }
     else {
       el.classList.add('enter');
       el.style.setProperty('--i', String(Math.min(fresh++, 14)));
     }
   });
+  // The big picture at the top and what's filled in later (Latest episodes...) stay as they are too.
+  const hero = view.querySelector('.hero-img'), newHero = tpl.content.querySelector('.hero-img');
+  if (hero && newHero && hero.getAttribute('src') === newHero.getAttribute('src')) { hero.classList.add('kept'); newHero.replaceWith(hero); }
+  ['latest-row', 'device-downloads'].forEach((id) => {
+    const was = view.querySelector(`#${id}`), now = tpl.content.querySelector(`#${id}`);
+    if (was && now) now.replaceWith(was);
+  });
   view.replaceChildren(tpl.content);
   view.querySelectorAll('img').forEach((img) => { if (img.complete && img.naturalWidth) img.classList.add('loaded'); });
+  if (scrolled.size) view.querySelectorAll('.row-track').forEach((t) => { const x = scrolled.get(rowName(t)); if (x) t.scrollLeft = x; });
+  if (focused && document.activeElement === document.body) {
+    [...view.querySelectorAll(`.card[data-id="${CSS.escape(focused.id)}"]`)].find((c) => rowName(c) === focused.row)?.focus({ preventScroll: true });
+  }
 }
 const viewTarget = { set innerHTML(html) { setView($('#view'), html); } };
 
@@ -814,6 +841,13 @@ $('#view').addEventListener('click', (e) => {
 });
 $('#view').addEventListener('keydown', (e) => {
   const card = e.target.closest('.card');
+  if (card && S.sel.on && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    if (S.sel.ids.has(card.dataset.id)) S.sel.ids.delete(card.dataset.id); else S.sel.ids.add(card.dataset.id);
+    sfx('select');
+    markSelection();
+    return;
+  }
   // (Enter on one of its buttons is that button's click: not the title page as well)
   if (card && e.key === 'Enter' && !e.target.closest('button, [data-act], a, input, select')) openTitle(card.dataset.id);
 });
@@ -834,14 +868,14 @@ function dragReset() {
   drag.start = null;
 }
 $('#view').addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || drag.float) return;
+  if (e.button !== 0 || drag.float || S.sel.on) return;
   const card = e.target.closest('.card');
   if (!card || e.target.closest('button, a, input, select')) return;
   drag.card = card;
   drag.start = { x: e.clientX, y: e.clientY, touch: e.pointerType !== 'mouse' };
   clearTimeout(drag.timer);
-  // A mouse: held a moment, or moved a little. A finger: held still (so it can still scroll).
-  drag.timer = setTimeout(() => { if (drag.start) dragBegin(drag.start.x, drag.start.y); }, drag.start.touch ? 420 : 260);
+  // A mouse: moved a little (a slow click is still a click). A finger: held still (so it can still scroll).
+  if (drag.start.touch) drag.timer = setTimeout(() => { if (drag.start) dragBegin(drag.start.x, drag.start.y); }, 420);
 });
 document.addEventListener('pointermove', (e) => {
   if (drag.start && !drag.float) {
@@ -881,6 +915,7 @@ function dragBegin(x, y) {
   drag.dy = drag.start.y - r.top;
   drag.grid = card.closest('.grid, .row-track');
   drag.moved = true;
+  drag.changed = false;
   const float = card.cloneNode(true);
   float.className = 'card drag-float';
   float.style.width = `${r.width}px`;
@@ -949,6 +984,7 @@ function dragOver(x, y) {
   const r = over.getBoundingClientRect();
   const after = x > r.left + r.width / 2;
   if ((after ? over.nextElementSibling : over.previousElementSibling) === drag.card) return;
+  drag.changed = true;
   slideCards(grid, () => over.insertAdjacentElement(after ? 'afterend' : 'beforebegin', drag.card));
 }
 function dragEnd(x, y, cancel) {
@@ -959,6 +995,7 @@ function dragEnd(x, y, cancel) {
   const hit = !cancel && x !== null ? document.elementFromPoint(x, y) : null;
   const chip = hit && hit.closest('[data-drop]');
   $$('.drop-over').forEach((el) => el.classList.remove('drop-over'));
+  $('#view')._html = null;                            // (moved by hand: the next draw is a real one)
   document.body.classList.remove('dragging');
   cancelAnimationFrame(drag.scroll);
   Object.assign(drag, { float: null, card: null, grid: null, last: null, scroll: 0, into: null });
@@ -991,6 +1028,7 @@ function dragEnd(x, y, cancel) {
   float.style.transition = 'transform .18s cubic-bezier(.2, .8, .2, 1)';
   float.style.transform = `translate(${r.left}px, ${r.top}px)`;
   setTimeout(finish, 180);
+  if (!drag.changed) return;                         // (let go where it was: nothing to remember)
   const shown = $$('.card', grid).map((c) => c.dataset.id);
   const rest = cardOrder().filter((id) => !shown.includes(id));
   try { localStorage.setItem('card-order', JSON.stringify([...shown, ...rest])); } catch { /* fine */ }
@@ -1165,9 +1203,9 @@ async function drawLatest() {
       <div class="card-info"><div class="card-title">${esc(item.title)}</div>
         <div class="card-meta">${esc(r.name || (r.when === 'new' ? 'Out now' : 'Coming soon'))}</div></div></div>`;
   }).join('');
-  box.innerHTML = cards ? `<section class="row row-latest"><div class="row-head"><h2>Latest episodes</h2>
+  setHTML(box, cards ? `<section class="row row-latest"><div class="row-head"><h2>Latest episodes</h2>
       <span class="muted small">new and coming this week, from the shows in your list</span></div>
-    <div class="row-track">${cards}</div></section>` : '';
+    <div class="row-track">${cards}</div></section>` : '');
 }
 document.addEventListener('click', (e) => {
   const card = e.target.closest('.card-latest');
@@ -1730,7 +1768,7 @@ function openModal(html, cls = '') {
 
 function modalsInert() {
   const open = $('#modal-root').children.length > 0;
-  ['#view', '#nav', '#tabbar'].forEach((sel) => { const el = $(sel); if (el) el.inert = open; });
+  ['#view', '#nav'].forEach((sel) => { const el = $(sel); if (el) el.inert = open; });
   // (windows over windows: only the top one takes the keyboard)
   const wins = [...$('#modal-root').children];
   wins.forEach((w, i) => { w.inert = i < wins.length - 1; });
@@ -1827,8 +1865,9 @@ function questionGuessType(q) {
 function openQuestions() {
   if ($$('#modal-root .questions-modal').length) return;
   const wrap = openModal('', 'questions-modal');
+  let shown = [];                        // (the questions as drawn: the list can change under them)
   const draw = () => {
-    const qs = S.library.questions || [];
+    const qs = shown = S.library.questions || [];
     const titleOpts = [...S.items].sort((a, b) => a.title.localeCompare(b.title))
       .map((i) => `<option value="${esc(i.id)}">${esc(i.title)} (${TYPE_ONE[i.type]})</option>`).join('');
     const fileList = (files) => `<div class="q-files">${files.slice(0, 3).map((f) => `<div>${esc(f)}</div>`).join('')}
@@ -1932,7 +1971,7 @@ function openQuestions() {
       card.style.height = `${card.offsetHeight}px`;
       card.classList.add('leaving');
     }
-    S.library = await request;
+    try { S.library = await request; } catch (err) { card?.classList.remove('leaving'); if (card) card.style.height = ''; throw err; }
     await new Promise((r) => setTimeout(r, card ? 220 : 0));
     render();
     if (wrap.isConnected) draw();
@@ -1940,7 +1979,8 @@ function openQuestions() {
   wrap.addEventListener('change', (e) => {
     const pick = e.target.closest('.q-pick');
     if (!pick || !pick.value) return;
-    const q = S.library.questions[Number(pick.closest('[data-q]').dataset.q)];
+    const q = shown[Number(pick.closest('[data-q]').dataset.q)];
+    if (!q) return;
     answer({ kind: 'title', key: q.key, item: pick.value }, pick.closest('.q-card')).catch(fail);
   });
   wrap.addEventListener('click', async (e) => {
@@ -1955,13 +1995,14 @@ function openQuestions() {
         S.library = await api('POST', '/api/library/undo', { key: undo.dataset.undo });
         await reload();
         toast('Undone - it\'s back in your questions');
-      } catch (err) { fail(err); }
+      } catch (err) { row.classList.remove('leaving'); row.style.height = ''; fail(err); }
       return;
     }
     const btn = e.target.closest('[data-a]');
     if (!btn) return;
     const box = btn.closest('[data-q]');
-    const q = S.library.questions[Number(box.dataset.q)];
+    const q = shown[Number(box.dataset.q)];
+    if (!q || box.classList.contains('leaving')) return;
     const a = btn.dataset.a;
     try {
       if (a === 'item') await answer({ kind: 'title', key: q.key, item: btn.dataset.item }, box);
@@ -2003,7 +2044,7 @@ async function sortNow(withAi = false) {
     if ($$('#modal-root .questions-modal').length && S.redrawQuestions) S.redrawQuestions(); else openQuestions();
     for (;;) {
       await new Promise((r) => setTimeout(r, 1200));
-      S.library = await api('GET', '/api/library');
+      S.library = await again(() => api('GET', '/api/library'));
       if (S.redrawQuestions) S.redrawQuestions();
       if (!S.library.sort_now?.running) break;
     }
@@ -2011,7 +2052,11 @@ async function sortNow(withAi = false) {
     const r = S.library.sort_now?.last;
     if (r) toast(r.sorted ? `Sorted ${r.sorted} group${r.sorted === 1 ? '' : 's'} of downloads${r.left ? ` · ${r.left} still need you` : ''}`
       : r.error ? `Nothing more sorted: ${r.error}` : 'Nothing more could be sorted for sure - the rest need you', r.sorted || !r.error ? '' : 'error');
-  } catch (err) { fail(err); }
+  } catch (err) {
+    if (S.library.sort_now) S.library.sort_now.running = false;
+    if (S.redrawQuestions) S.redrawQuestions();
+    fail(err);
+  }
 }
 
 function sortNowReport() {
@@ -2194,9 +2239,16 @@ function drawFind(mode) {
       <a class="find-tile mood" href="#/find/mood"><span class="find-icon">✨</span><b>I'm in the mood for…</b></a></div>`;
     return;
   }
+  const a = body.contains(document.activeElement) && document.activeElement.matches('input') ? document.activeElement : null;
+  const typing = a && { name: a.name, genre: a.classList.contains('genre-filter'), at: [a.selectionStart, a.selectionEnd] };
+  const genre = $('.genre-filter', body)?.value || '';
   if (mode === 'top') drawFindTop(body);
   else if (mode === 'search') drawFindSearch(body);
   else drawFindMood(body);
+  const filter = $('.genre-filter', body);
+  if (filter && genre) { filter.value = genre; filterGenres(genre); }
+  const input = typing && (typing.genre ? filter : typing.name && body.querySelector(`input[name="${typing.name}"]`));
+  if (input && !input.disabled) { input.focus({ preventScroll: true }); input.setSelectionRange(...typing.at); }
 }
 
 const segmented = (name, options, value) => `<div class="seg" data-seg="${name}">${options.map(([k, l]) => `<button class="${String(k) === String(value) ? 'on' : ''}" data-v="${esc(k)}">${esc(l)}</button>`).join('')}</div>`;
@@ -2386,7 +2438,7 @@ function drawFindMood(body) {
     <div class="mood-step"><div class="mood-ask">What do you want to watch?</div>
       <div class="seg mood-kinds">${MOOD_KINDS.map(([v, l]) => `<button type="button" data-f="mood-kind" data-v="${v}" class="${st.kind === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <form class="mood-form ${picked ? '' : 'waiting'}" data-f="mood-form">
-      <input class="input" name="text" autocomplete="off" spellcheck="false" value="${esc(st.text || '')}"
+      <input class="input" name="text" autocomplete="off" spellcheck="false" value="${esc(st.typed ?? st.text ?? '')}"
         placeholder="${picked ? 'A title, a word or a sentence - e.g. Interstellar, cozy, a heist with a twist' : 'Pick films, TV shows or anime first'}" ${picked ? '' : 'disabled'}>
       <button class="btn btn-red" type="submit" ${picked && !st.busy ? '' : 'disabled'}>Find</button></form>
     ${hasAi ? '' : '<p class="muted small">Without an AI helper you get titles like the one you type. Add a free key in Settings for picks that follow any words. <button class="btn btn-sm btn-ghost" data-f="settings">Open Settings</button></p>'}
@@ -2410,6 +2462,7 @@ const moodSig = (j) => JSON.stringify([j.like.length, j.picks.length, j.from_lis
 async function moodSend(text) {
   const st = S.find.mood;
   st.text = text;
+  st.typed = undefined;
   st.busy = true; st.error = ''; st.job = null;
   drawFind('mood');
   let j;
@@ -2538,8 +2591,9 @@ $('#view').addEventListener('click', async (e) => {
     const r = findList(card.dataset.list)[Number(card.dataset.i)];
     if (!r) return;
     if (f === 'add') {
-      e.target.closest('button').disabled = true;
-      try { await findAdd(r); } catch (err) { fail(err); }
+      const btn = e.target.closest('button');
+      btn.disabled = true;
+      try { await findAdd(r); } catch (err) { fail(err); btn.disabled = false; }
     } else if (f === 'open') openTitle(r.in_list || r.id);
     else findPreview(r);
   }
@@ -2554,6 +2608,7 @@ $('#view').addEventListener('change', (e) => {
 });
 $('#view').addEventListener('input', (e) => {
   if (e.target.name === 'q' && e.target.closest('[data-f="search-form"]')) S.find.search.q = e.target.value;
+  if (e.target.name === 'text' && e.target.closest('[data-f="mood-form"]')) S.find.mood.typed = e.target.value;
   if (e.target.classList.contains('genre-filter')) filterGenres(e.target.value);
 });
 
@@ -2713,7 +2768,7 @@ function openImportMal() {
   };
   const follow = async () => {
     for (;;) {
-      const st = await api('GET', '/api/import/status');
+      const st = await again(() => api('GET', '/api/import/status'));
       const pct = st.total ? (st.done / st.total) * 100 : 100;
       out.innerHTML = `<div class="import-progress"><div class="bar"><i style="width:${pct.toFixed(1)}%"></i></div>
         <p>${st.running ? `Adding ${esc(st.current)}… (${st.done} of ${st.total})` : `<b>Done:</b> ${st.added} added${st.already ? `, ${st.already} were already in your list` : ''}.`}</p>
@@ -2742,7 +2797,7 @@ function openImportMal() {
       if (!statuses.length) { toast('Tick at least one', 'error'); return; }
       try {
         await api('POST', '/api/import/mal', { ...source, statuses });
-        follow();
+        await follow();
       } catch (err) { fail(err); }
     }
   });
@@ -4186,7 +4241,9 @@ function drawTorrentBox(wrap) {
     ? `<div class="get-magnet"><button class="btn btn-white btn-sm" data-t="get-magnet">${ICON.search} Get magnet</button>
         <span class="muted small">Finds the best torrent of it on your sites: ${what}, best quality, most seeders.</span></div>`
     : '<p class="muted small">Add your own torrent sites in <button class="linkish" data-t="tor-settings">Settings</button> and <b>Get magnet</b> finds it there for you.</p>';
-  box.innerHTML = `${cards}${finder}
+  const typed = $('#magnet-in', box);
+  const typing = typed && { text: typed.value, on: document.activeElement === typed, at: [typed.selectionStart, typed.selectionEnd] };
+  const drawn = setHTML(box, `${cards}${finder}
     <div class="magnet-row"><input class="input" id="magnet-in" placeholder="Paste a magnet link (magnet:?xt=…)" autocomplete="off" spellcheck="false">
       ${data.torrents.length ? `<button class="btn btn-white btn-sm" data-t="add-magnet" data-how="add" title="Keep the one it has too: useful when one magnet has only some of the episodes">+ Add another</button>
         <button class="btn btn-ghost btn-sm" data-t="add-magnet" data-how="replace" title="Instead of the one it has (that one and what it downloaded go)">Replace</button>`
@@ -4196,7 +4253,11 @@ function drawTorrentBox(wrap) {
       <button class="btn btn-ghost btn-sm danger" data-t="forget-magnet" title="Take the torrent off this title (what it downloaded goes too)">Remove magnet</button></div>` : ''}
     ${data.torrents.length ? `<label class="check-row keep-row"><input type="checkbox" data-t="tor-keep" ${data.keep ? 'checked' : ''}>
       <span><b>Keep downloaded episodes</b><br><span class="muted small">${data.keep ? 'Episodes stay on your computer after you watch them.'
-    : `Off: an episode you watch to the end credits is deleted ${mins} minutes later. One you stop part way through is kept.`}</span></span></label>` : ''}`;
+    : `Off: an episode you watch to the end credits is deleted ${mins} minutes later. One you stop part way through is kept.`}</span></span></label>` : ''}`);
+  if (drawn && typing?.text) {
+    const input = $('#magnet-in', box);
+    if (input) { input.value = typing.text; if (typing.on) { input.focus({ preventScroll: true }); input.setSelectionRange(...typing.at); } }
+  }
 }
 
 async function deleteEpisodeFile(wrap, item, key) {
@@ -4520,7 +4581,7 @@ function openFinderWindow(item, onAdded = () => {}, opts = {}) {
   };
   const load = async () => {
     if (!m.isConnected) return;
-    try { draw(await api('GET', `/api/items/${item.id}/find-torrent`)); } catch (err) { fail(err); }
+    try { draw(await again(() => api('GET', `/api/items/${item.id}/find-torrent`))); } catch (err) { fail(err); }
   };
   m.onClose = () => clearTimeout(m.timer);
   m.addEventListener('click', async (e) => {
@@ -4620,7 +4681,7 @@ function openPlan(hash, onChange = () => {}) {
   };
   const load = async () => {
     if (!m.isConnected) return;
-    try { draw(await api('GET', `/api/torrents/${hash}/plan`)); } catch (err) { fail(err); }
+    try { draw(await again(() => api('GET', `/api/torrents/${hash}/plan`))); } catch (err) { fail(err); }
   };
   m.onClose = () => clearTimeout(m.timer);
   m.addEventListener('change', async (e) => {
@@ -4935,10 +4996,12 @@ async function drawEpisodes(wrap) {
   const pages = Math.ceil(count / PAGE);
   if (st.page >= pages) st.page = 0;
 
-  picker.innerHTML = `${seasons.length > 1 ? `<select class="select" id="season-sel">${seasons.map((s) => `<option value="${s.number}" ${s.number === st.season ? 'selected' : ''}>${seasonName(s.number)}</option>`).join('')}</select>` : ''}
-    ${pages > 1 ? `<select class="select" id="page-sel">${Array.from({ length: pages }, (_, i) => `<option value="${i}" ${i === st.page ? 'selected' : ''}>Episodes ${i * PAGE + 1}-${Math.min(count, (i + 1) * PAGE)}</option>`).join('')}</select>` : ''}`;
-  $('#season-sel', picker)?.addEventListener('change', (e) => { st.season = Number(e.target.value); st.page = 0; drawEpisodes(wrap); });
-  $('#page-sel', picker)?.addEventListener('change', (e) => { st.page = Number(e.target.value); drawEpisodes(wrap); });
+  const newPicker = setHTML(picker, `${seasons.length > 1 ? `<select class="select" id="season-sel">${seasons.map((s) => `<option value="${s.number}" ${s.number === st.season ? 'selected' : ''}>${seasonName(s.number)}</option>`).join('')}</select>` : ''}
+    ${pages > 1 ? `<select class="select" id="page-sel">${Array.from({ length: pages }, (_, i) => `<option value="${i}" ${i === st.page ? 'selected' : ''}>Episodes ${i * PAGE + 1}-${Math.min(count, (i + 1) * PAGE)}</option>`).join('')}</select>` : ''}`);
+  if (newPicker) {
+    $('#season-sel', picker)?.addEventListener('change', (e) => { st.season = Number(e.target.value); st.page = 0; drawEpisodes(wrap); });
+    $('#page-sel', picker)?.addEventListener('change', (e) => { st.page = Number(e.target.value); drawEpisodes(wrap); });
+  }
 
   // TMDB has episode names and pictures (and air dates) for shows from it.
   let details = null;
@@ -4997,7 +5060,8 @@ async function drawEpisodes(wrap) {
         <div class="ep-num">${n}</div><div><div class="ep-title">Episode ${n}</div>${bar}</div><div class="ep-tags">${tags}${epMore(key, n)}</div></div>`);
     }
   }
-  list.innerHTML = rows.join('');
+  const on = list.contains(document.activeElement) ? document.activeElement.closest('.ep')?.dataset.ep : '';
+  if (setHTML(list, rows.join('')) && on) $(`.ep[data-ep="${on}"]`, list)?.focus({ preventScroll: true });
 }
 
 // An episode row with the keyboard: Enter plays it (as a click does).
@@ -5337,7 +5401,11 @@ function watchChoice(wrap, { reason = '' } = {}) {
           if (wrap.isConnected) decideWatch(wrap);
         });
       }
-    } catch (err) { fail(err); }
+    } catch (err) {
+      // (back to the choices, saying why - not left on "getting it ready")
+      if (wrap.isConnected && ['stream', 'play-anyway', 'add-magnet'].includes(c)) watchChoice(wrap, { reason: err.message || String(err) });
+      else fail(err);
+    }
   });
   if (tor.available && !stream) {
     api('GET', `/api/items/${item.id}/torrents`).then((d) => {
@@ -5558,30 +5626,31 @@ function openPicker(item, opts = {}) {
     const button = (track, label) => `<button class="btn ${st.track === track ? 'btn-white' : 'btn-grey'} picker-track" data-pk="go" data-track="${track}">
       ${picked[track || 'video'] ? '<span class="picker-check">✓</span>' : ''}${label}</button>`;
     const names = { sub: 'Sub', dub: 'Dub' };
-    tracks.innerHTML = anime
+    setHTML(tracks, anime
       ? `${button('sub', 'Sub')}${button('dub', 'Dub')}<span class="muted small">${picked.sub || picked.dub
         ? `Connected: ${['sub', 'dub'].filter((t) => picked[t]).map((t) => `${names[t]} (${esc(picked[t].site_name)})`).join(', ')}`
         : 'Choose Sub or Dub, then find it on the page'}</span>`
-      : `${button('', picked.video ? 'Open the browser again' : 'Open the browser')}${picked.video ? `<span class="muted small">Connected on ${esc(picked.video.site_name)}</span>` : ''}`;
+      : `${button('', picked.video ? 'Open the browser again' : 'Open the browser')}${picked.video ? `<span class="muted small">Connected on ${esc(picked.video.site_name)}</span>` : ''}`);
   };
   const fmtLen = (sec) => (sec ? `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}` : '');
   const poll = async () => {
     if (!st.job || !wrap.isConnected) return;
     let d;
-    try { d = await api('GET', `/api/pick/${st.job}`); } catch { return; }
-    if (!wrap.isConnected) return;
+    const job = st.job;
+    try { d = await again(() => api('GET', `/api/pick/${job}`)); } catch { return; }
+    if (!wrap.isConnected || st.job !== job) return;
     const it = findItem(item.id);
     if (it) it.picked = d.picked;
     item.picked = d.picked;
     drawTracks();
     const used = new Set(list._used || []);
     const videos = d.videos.slice().reverse();
-    list.innerHTML = `<div class="picker-status muted small">${d.open ? '<span class="spin-dot"></span> Watching the browser window' : 'The browser window was closed'}
+    if (!list._busy) setHTML(list, `<div class="picker-status muted small">${d.open ? '<span class="spin-dot"></span> Watching the browser window' : 'The browser window was closed'}
         - ${videos.length ? `${videos.length} video${videos.length === 1 ? '' : 's'} so far` : 'no video yet: play it there'}</div>
       ${videos.map((v) => `<div class="picker-video">
         <div><b>Video ${v.n}</b>${v.length ? `<span class="tag">${fmtLen(v.length)}</span>` : ''}${v.quality ? `<span class="tag">${esc(v.quality)}</span>` : ''}<span class="tag">${v.kind === 'playlist' ? 'stream' : 'file'}</span>
           <div class="muted small">from ${esc(v.frame || v.host)}${v.frame && v.frame !== v.host ? ` · served by ${esc(v.host)}` : ''}${v.after ? ` · after you pressed “${esc(v.after)}”` : ''}</div></div>
-        ${used.has(v.n) ? '<button class="btn btn-grey btn-sm" disabled>✓ Connected</button>' : `<button class="btn btn-white btn-sm" data-pk="use" data-n="${v.n}">Use this one</button>`}</div>`).join('')}`;
+        ${used.has(v.n) ? '<button class="btn btn-grey btn-sm" disabled>✓ Connected</button>' : `<button class="btn btn-white btn-sm" data-pk="use" data-n="${v.n}">Use this one</button>`}</div>`).join('')}`);
     if (d.open) st.timer = setTimeout(poll, 1500);
   };
   const start = async (track) => {
@@ -5589,12 +5658,12 @@ function openPicker(item, opts = {}) {
     st.track = track;
     list._used = [];
     drawTracks();
-    list.innerHTML = '<div class="center"><div class="spinner"></div><p class="muted small">Opening the browser…</p></div>';
+    setHTML(list, '<div class="center"><div class="spinner"></div><p class="muted small">Opening the browser…</p></div>');
     try {
       const d = await api('POST', `/api/items/${item.id}/pick`, { site: st.site, season: st.season, episode: st.episode, track });
       st.job = d.id;
       poll();
-    } catch (e) { list.innerHTML = ''; fail(e); }
+    } catch (e) { setHTML(list, ''); fail(e); }
   };
   wrap.addEventListener('change', (e) => {
     const el = e.target.closest('[data-pk]');
@@ -5611,6 +5680,7 @@ function openPicker(item, opts = {}) {
     else if (a === 'ok') closeModal(wrap);
     else if (a === 'use') {
       el.disabled = true;
+      list._busy = true;
       try {
         const r = await api('POST', `/api/pick/${st.job}/use`, { n: Number(el.dataset.n) });
         const it = findItem(item.id);
@@ -5620,7 +5690,7 @@ function openPicker(item, opts = {}) {
         drawTracks();
         el.textContent = '✓ Connected';
         toast(`${anime ? (st.track === 'dub' ? 'Dub' : 'Sub') : series ? 'Episode' : 'Film'} connected on ${r.site}${series ? ' - the other episodes are connecting the same way' : ''}`);
-      } catch (err) { el.disabled = false; fail(err); }
+      } catch (err) { el.disabled = false; fail(err); } finally { list._busy = false; }
     }
   });
   drawTracks();
@@ -5735,15 +5805,17 @@ function openSubsJob(titleWrap, item) {
     try { d = await api('GET', `/api/items/${item.id}/subs`); } catch { setTimeout(tick, 1500); return; }
     const j = d.job || {};
     const pct = Math.round((j.progress || 0) * 100);
-    body.innerHTML = `<div class="buf-bar"><i style="width:${pct}%"></i></div>
-      <div class="buf-line"><b class="buf-pct">${pct}%</b><span class="muted small">${esc(j.stage || '')}</span></div>
+    setHTML(body, `<div class="buf-bar"><i></i></div>
+      <div class="buf-line"><b class="buf-pct"></b><span class="muted small">${esc(j.stage || '')}</span></div>
       ${j.release ? `<p class="muted small">Trying: ${esc(j.release)}</p>` : ''}
       ${j.total ? `<p class="muted small">${j.done} of ${j.total} other episodes</p>` : ''}
       ${j.asking ? `<p><b>Are the subtitles in sync?</b> Seek around in the player to check - answer there (Y / N) or here.</p>
         <div class="btns"><button class="btn btn-white" data-a="yes">Yes, in sync</button><button class="btn btn-ghost" data-a="no">No, try another</button>
         <button class="btn btn-ghost" data-a="stop">Stop</button></div>`
     : j.running ? '<div class="btns"><button class="btn btn-ghost btn-sm" data-a="stop">Stop</button></div>'
-      : '<div class="btns"><button class="btn btn-white" data-a="close">Done</button></div>'}`;
+      : '<div class="btns"><button class="btn btn-white" data-a="close">Done</button></div>'}`);
+    $('.buf-bar i', body).style.width = `${pct}%`;
+    $('.buf-pct', body).textContent = `${pct}%`;
     if (!j.running) { drawSubsBar(titleWrap); drawEpisodes(titleWrap); return; }
     setTimeout(tick, j.asking ? 1000 : 600);
   };
@@ -6433,7 +6505,7 @@ async function teachSite(wrap, i, row) {
   const look = async () => {
     if (!m.isConnected) return;
     let v;
-    try { v = await api('GET', `/api/video-sites/teach/${job.id}`); } catch { return; }
+    try { v = await again(() => api('GET', `/api/video-sites/teach/${job.id}`)); } catch { return; }
     if (v.url) {
       learned = v.url;
       $('.teach-out', m).innerHTML = `<span class="ok">✓ Learned:</span> <code>${esc(v.url)}</code>`;
@@ -6898,7 +6970,7 @@ async function openSettings(focus = '') {
       } else if (a.startsWith('site-')) {
         await siteAction(wrap, a, e.target.closest('[data-i]'));
       } else if (a.startsWith('svc-')) {
-        serviceAction(wrap, a, e.target.closest(a === 'svc-pick' ? '[data-p]' : '[data-i]'));
+        await serviceAction(wrap, a, e.target.closest(a === 'svc-pick' ? '[data-p]' : '[data-i]'));
       } else if (a === 'open-downloads' || a === 'open-data' || a === 'open-sync') {
         await api('POST', '/api/open-place', { which: a.slice(5) });
       } else if (a === 'dl-extra') {
@@ -7233,19 +7305,19 @@ async function pickWindow(job) {
   let busy = false;
   const draw = async () => {
     let d;
-    try { d = await api('GET', `/api/pick/${job}`); } catch { box.innerHTML = '<p class="muted">This window has finished.</p>'; return; }
+    try { d = await again(() => api('GET', `/api/pick/${job}`)); } catch { box.innerHTML = '<p class="muted">This window has finished.</p>'; return; }
     if (!d.open) { box.innerHTML = '<p class="muted">The browser was closed.</p>'; return; }
     const what = d.track === 'dub' ? 'the dub' : d.track === 'sub' ? 'the sub' : 'it';
     const videos = d.videos.slice().reverse();
     if (!busy) {
-      box.innerHTML = `<h2>Videos found</h2>
+      setHTML(box, `<h2>Videos found</h2>
         <p class="muted small">Play ${what} in the browser on the left - every video it loads appears here, newest at the top.
           Pick the right one: it's connected, and the browser closes.</p>
         <div class="picker-status muted small"><span class="spin-dot"></span> ${videos.length ? `${videos.length} so far` : 'Nothing yet - press play there'}</div>
         <div class="picker-list">${videos.map((v) => `<div class="picker-video">
           <div><b>Video ${v.n}</b>${v.length ? `<span class="tag">${fmtLen(v.length)}</span>` : ''}${v.quality ? `<span class="tag">${esc(v.quality)}</span>` : ''}<span class="tag">${v.kind === 'playlist' ? 'stream' : 'file'}</span>
             <div class="muted small">from ${esc(v.frame || v.host)}${v.after ? ` · after “${esc(v.after)}”` : ''}</div></div>
-          <button class="btn btn-white btn-sm" data-n="${v.n}">Use this one</button></div>`).join('')}</div>`;
+          <button class="btn btn-white btn-sm" data-n="${v.n}">Use this one</button></div>`).join('')}</div>`);
     }
     setTimeout(draw, 1200);
   };
