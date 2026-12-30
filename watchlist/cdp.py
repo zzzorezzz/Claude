@@ -565,8 +565,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
     open_page = open_page or _chromium_page
     page = None
     click = webtools.learned_click(url, click)
-    if click and click.get("quick"):
-        timeout = min(timeout, 15)
+    quick = bool(click and click.get("quick"))
     found, got, opts = [], threading.Event(), {"subs": [], "pictures": []}
     skip = webtools._skip()
 
@@ -645,6 +644,12 @@ def catch_video(url, timeout=30, click=None, open_page=None):
             while time.time() < deadline:
                 if webtools.stopped():
                     return None
+                if quick and webtools.no_such_button(opts, videos(), deadline - timeout):
+                    # (no Sub to press here: what this page plays by itself, then - without opening it again)
+                    quick, click = False, None
+                    opts["gave_up"] = opts["no_click"] = True
+                    if videos():
+                        got.set()
                 got.wait(0.5)
                 if got.is_set():
                     time.sleep(1.2)
@@ -663,6 +668,8 @@ def catch_video(url, timeout=30, click=None, open_page=None):
                 # (a server or an episode asked for by name that was never there to press: not
                 # what played by itself instead - that would look like a switch that worked)
                 return {"url": "", "headers": {}, "subs": [], "servers": webtools.servers_of(opts, url)}
+            if not found and opts.get("gave_up"):
+                return {"url": "", "headers": {}, "subs": [], "servers": webtools.servers_of(opts, url), "no_click": True, "gave_up": True}
             if not found:
                 servers = webtools.servers_of(opts, url)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers} if servers else None
@@ -672,7 +679,7 @@ def catch_video(url, timeout=30, click=None, open_page=None):
             return {"url": best[0], "headers": best[1], "subs": list(opts["subs"]), "servers": webtools.servers_of(opts, url),
                     "pictures": [p for p in opts["pictures"] if p not in {f[0] for f in found}],
                     "listed": list(opts.get("listed") or []), "where": opts.get("where"),
-                    "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at")),
+                    "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at")),
                     "videos": [f[0] for f in found]}
         except (CDPError, OSError):
             return None

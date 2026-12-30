@@ -85,8 +85,9 @@ async function api(method, path, body) {
     opts.body = JSON.stringify(body);
   }
   let res;
+  const worked = method === 'GET' ? null : buttonWorks();
   try {
-    res = await fetch(path, opts);
+    res = await fetch(path, opts).finally(worked || undefined);
     api.misses = 0;
   } catch {
     if (REMOTE) {
@@ -145,7 +146,7 @@ function toast(message, kind = '') {
   el.className = `toast ${kind}`;
   el.textContent = message;
   $('#toasts').append(el);
-  setTimeout(() => el.remove(), kind === 'error' ? 6000 : 3500);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 200); }, kind === 'error' ? 6000 : 3500);
 }
 const fail = (e) => { if (!e?.shown) toast(e.message || String(e), 'error'); };
 
@@ -449,6 +450,7 @@ function route() {
   if (parts[0] === 'downloads' && TYPES.includes(parts[1])) return { name: 'downloads', type: parts[1] };
   if (parts[0] === 'find') return { name: 'find', mode: parts[1] || '' };
   if (parts[0] === 'watched') return { name: 'watched' };
+  if (parts[0] === 'favourites') return { name: 'favourites' };
   return { name: 'home' };
 }
 
@@ -513,6 +515,7 @@ function render() {
   else if (r.name === 'downloads') renderDownloads(view, r.type);
   else if (r.name === 'find') renderFind(view, r.mode);
   else if (r.name === 'watched') renderWatched(view);
+  else if (r.name === 'favourites') renderFavourites(view);
   else if (r.id) renderCollection(view, r.id);
   else renderCollections(view);
   markSelection();
@@ -659,6 +662,7 @@ function cardHTML(item, opts = {}) {
   const inner = `<div class="poster-fallback">${esc(item.title)}</div>
     ${item.poster ? `<img class="poster" src="${esc(item.poster)}" alt="" loading="lazy" decoding="async">` : ''}
     ${opts.resume ? resumeBarHTML(item) : badge}
+    ${item.favorite && !opts.resume ? '<span class="badge-fav"><svg viewBox="0 0 24 24"><path d="M12 21s-7.6-4.7-10-9.2C.2 8.4 1.9 4.4 5.7 3.7 8.3 3.2 10.7 4.4 12 6.6c1.3-2.2 3.7-3.4 6.3-2.9 3.8.7 5.5 4.7 3.7 8.1C19.6 16.3 12 21 12 21z"/></svg></span>' : ''}
     ${item.in_watched && route().name !== 'watched' ? `<span class="badge-watched">${ICON.check} WATCHED</span>` : ''}
     <div class="card-info">
       <div class="card-buttons">
@@ -708,7 +712,7 @@ function rowHTML({ title, link, items, addType, emptyText, tools = '' }) {
     <div class="row-track">
       ${addType ? addTileHTML(addType) : ''}
       ${shown.map(cardHTML).join('')}
-      ${items.length && link ? `<a class="tile tile-more" href="${link}"><span class="arrow">›</span><b>Show more</b><span>${items.length} title${items.length === 1 ? '' : 's'}</span></a>` : ''}
+      ${items.length && link && (addType || items.length > shown.length) ? `<a class="tile tile-more" href="${link}"><span class="arrow">›</span><b>Show more</b><span>${items.length} title${items.length === 1 ? '' : 's'}</span></a>` : ''}
       ${items.length ? '' : `<div class="row-empty">${esc(emptyText)}</div>`}
     </div>
   </section>`;
@@ -929,6 +933,7 @@ function dragBegin(x, y) {
   float.style.height = `${r.height}px`;
   document.body.appendChild(float);
   drag.float = float;
+  drag.swing = swinging(float, drag.dx, drag.dy, r.width, r.height);
   card.classList.add('drag-place');
   document.body.classList.add('dragging');
   if (navigator.vibrate) navigator.vibrate(15);
@@ -957,9 +962,11 @@ function dragMove(x, y) {
   const float = drag.float;
   if (drag.into) {
     // Over a folder: it shrinks and goes into it (the folder lit up) - let go, and it's in there.
+    drag.swing.hold();
     float.classList.add('drag-into');
     float.style.transform = intoFolder(float, drag.into, 1);
   } else {
+    drag.swing.free();
     if (float.classList.contains('drag-into')) {
       // ...away again: it comes back out to the pointer, as it was.
       float.classList.remove('drag-into');
@@ -967,8 +974,8 @@ function dragMove(x, y) {
       clearTimeout(drag.outTimer);
       drag.outTimer = setTimeout(() => float.classList.remove('drag-out'), 200);
     }
-    float.style.transform = `translate(${x - drag.dx}px, ${y - drag.dy}px) scale(1.06) rotate(-1.5deg)`;
   }
+  drag.swing.move(x, y);
 }
 // Where a poster sits going into a folder chip: small, over its middle (`size` 1), or all the way in.
 function intoFolder(float, chip, size) {
@@ -999,6 +1006,7 @@ function dragEnd(x, y, cancel) {
   const card = drag.card;
   const float = drag.float;
   const grid = drag.grid;
+  drag.swing?.stop();
   const hit = !cancel && x !== null ? document.elementFromPoint(x, y) : null;
   const chip = hit && hit.closest('[data-drop]');
   $$('.drop-over').forEach((el) => el.classList.remove('drop-over'));
@@ -1032,9 +1040,9 @@ function dragEnd(x, y, cancel) {
   }
   // It settles into its place, and the order on screen is your order.
   const r = card.getBoundingClientRect();
-  float.style.transition = 'transform .18s cubic-bezier(.2, .8, .2, 1)';
+  float.style.transition = 'transform .26s cubic-bezier(.2, 1.25, .4, 1)';
   float.style.transform = `translate(${r.left}px, ${r.top}px)`;
-  setTimeout(finish, 180);
+  setTimeout(finish, 260);
   if (!drag.changed) return;                         // (let go where it was: nothing to remember)
   const shown = $$('.card', grid).map((c) => c.dataset.id);
   const rest = cardOrder().filter((id) => !shown.includes(id));
@@ -1183,6 +1191,7 @@ function renderHome(view) {
     ${typeof REMOTE !== 'undefined' && REMOTE ? '<div id="device-downloads"></div>' : ''}
     ${continueRowHTML()}
     ${S.genre ? '' : '<div id="latest-row"></div>'}
+    ${favourites().length && !S.genre ? rowHTML({ title: 'Favourites', link: '#/favourites', items: favourites() }) : ''}
     ${simpleMode() ? '' : downloadsSectionHTML()}
     <div class="section-head"><h2>Your list</h2><span class="muted small">everything you've added, downloaded or not</span></div>
     ${rows}${aboutHTML()}</div>`;
@@ -1195,23 +1204,40 @@ function renderHome(view) {
 async function drawLatest() {
   const box = $('#latest-row');
   if (!box) return;
-  let rows = [];
-  try { rows = (await api('GET', '/api/latest')).episodes || []; } catch { return; }
-  if (!box.isConnected) return;
+  const head = `<div class="row-head"><h2>Latest episodes</h2>
+      <span class="muted small">new and coming this week, from the shows in your list</span></div>`;
+  if (S.latest) showLatest(box, head, S.latest);
+  else if (listed().some((i) => i.next_air || i.last_air)) setHTML(box, `<section class="row row-latest latest-wait">${head}<div class="row-track">${'<i></i>'.repeat(4)}</div></section>`);
+  try { S.latest = (await api('GET', '/api/latest')).episodes || []; } catch { S.latest = S.latest || []; }
+  const now = $('#latest-row');
+  if (now) showLatest(now, head, S.latest);
+}
+
+// "Today", "Tomorrow", "Tuesday" (it's within the week), else the date.
+function fmtSoon(day) {
+  const d = new Date(`${String(day).slice(0, 10)}T12:00:00`), t = new Date();
+  t.setHours(12, 0, 0, 0);
+  const n = Math.round((d - t) / 86400000);
+  return n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n > 1 && n < 7 ? d.toLocaleDateString(undefined, { weekday: 'long' }) : fmtAirDay(day);
+}
+
+function showLatest(box, head, all) {
+  const dayOf = (r) => { const d = r.at ? new Date(r.at * 1000) : null; return d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : r.date; };
+  const rows = all.filter((r, i) => all.findIndex((x) => x.item_id === r.item_id) === i);       // (each show once: what's new before what's coming)
   const cards = rows.map((r) => {
     const item = findItem(r.item_id);
     if (!item) return '';
     const label = epLabel({ season: r.s, episode: r.e });
-    const when = r.when === 'new' ? 'NEW' : fmtAirDay(r.at ? new Date(r.at * 1000).toISOString().slice(0, 10) : r.date);
+    const when = r.when === 'new' ? 'New' : fmtSoon(dayOf(r));
+    const next = r.when === 'new' && all.find((x) => x.item_id === r.item_id && x.when === 'soon');
     return `<div class="card card-latest" data-id="${esc(item.id)}" data-latest="${esc(`${r.s}:${r.e}`)}" data-when="${esc(r.when)}" tabindex="0">
       <div class="poster-fallback">${esc(item.title)}</div>
       ${item.poster ? `<img class="poster" src="${esc(item.poster)}" alt="" loading="lazy" decoding="async">` : ''}
       <span class="badge-latest ${r.when}">${esc(when)} · ${esc(label)}</span>
       <div class="card-info"><div class="card-title">${esc(item.title)}</div>
-        <div class="card-meta">${esc(r.name || (r.when === 'new' ? 'Out now' : 'Coming soon'))}</div></div></div>`;
+        <div class="card-meta">${esc(r.name || (r.when === 'new' ? 'Out now' : `Airs ${fmtAirDay(dayOf(r))}`))}${next ? ` · next ${esc(fmtSoon(dayOf(next)))}` : ''}</div></div></div>`;
   }).join('');
-  setHTML(box, cards ? `<section class="row row-latest"><div class="row-head"><h2>Latest episodes</h2>
-      <span class="muted small">new and coming this week, from the shows in your list</span></div>
+  setHTML(box, cards ? `<section class="row row-latest">${head}
     <div class="row-track">${cards}</div></section>` : '');
 }
 document.addEventListener('click', (e) => {
@@ -1374,6 +1400,28 @@ function renderWatched(view) {
   </div>`;
 }
 
+const favourites = () => S.items.filter((i) => i.favorite).sort((a, b) => b.favorite - a.favorite);
+
+function renderFavourites(view) {
+  const all = applyGenre(favourites());
+  view.innerHTML = `<div class="page">
+    <div class="page-head"><h1>Favourites</h1><span class="count">${all.length} title${all.length === 1 ? '' : 's'} · newest first</span>${filterNote()}
+      <span class="spacer"></span>${all.length ? selectButton() : ''}</div>
+    ${all.length ? `<div class="grid">${all.map(cardHTML).join('')}</div>` : '<p class="muted">Nothing here yet. Press the heart on a title\'s page.</p>'}
+  </div>`;
+}
+
+// The heart: on a title's page and in its menu.
+async function setFavourite(item, on) {
+  $$(`#modal-root .overlay[data-item-id="${item.id}"] [data-t="fav"]`).forEach((b) => {
+    heartSet(b, on);
+    b.title = on ? 'One of your favourites - press to take it off' : 'Add to your favourites';
+    b.setAttribute('aria-pressed', String(on));
+  });
+  if (on) sfx('add');
+  try { upsert(await api('PUT', `/api/items/${item.id}`, { favorite: on })); render(); } catch (e) { fail(e); refreshOpenTitle(true); }
+}
+
 function renderDownloads(view, type) {
   const items = sortItems(applyGenre(listed().filter((i) => i.type === type && hasFiles(i))));
   view.innerHTML = `<div class="page">
@@ -1496,7 +1544,7 @@ async function openShareCollection(id) {
     if (!b) return;
     if (b.dataset.s === 'phone-share') { phone()?.share($('.share-code', wrap).value); return; }
     if (b.dataset.s === 'stop') {
-      if (!confirm('Stop sharing this collection? The link stops working; those who have it keep what they have.')) return;
+      if (!(await confirmModal('Stop sharing this collection?', 'The link stops working; those who have it keep what they have.', 'Stop sharing'))) return;
       try {
         await api('POST', `/api/collections/${id}/share`, { stop: true });
         closeModal(wrap); await reload();
@@ -1585,6 +1633,7 @@ function renderSearch(view) {
 /* ============================================================== menus */
 
 function closeMenu() {
+  [...$('#menu-root').children].forEach(menuGoes);
   $('#menu-root').innerHTML = '';
   ['#sort-menu', '#genre-menu', '#browse-menu'].forEach((sel) => $(sel)?.classList.add('hidden'));   // (the top bar's too)
 }
@@ -1600,6 +1649,7 @@ function placeMenu(menu, anchor) {
   menu.style.left = `${Math.max(8, x)}px`;
   menu.style.top = `${y}px`;
   $('#menu-root').append(menu);
+  menuGrowsFrom(menu, anchor.getBoundingClientRect ? r.left + r.width / 2 : anchor.x, anchor.getBoundingClientRect ? r.top + r.height / 2 : anchor.y);
 }
 
 function openItemMenu(item, anchor, { inTitle = false, local = null } = {}) {
@@ -1623,6 +1673,7 @@ function openItemMenu(item, anchor, { inTitle = false, local = null } = {}) {
     ${isWatching(item) ? `<button data-m="where">✎&nbsp; Where I am${isSeries(item) ? ` (${esc(epLabel(item.progress))})` : ''}…</button>
       <button data-m="cw-off">⊖&nbsp; Take off Currently watching</button>`
     : '<button data-m="cw-on">⊕&nbsp; Add to Currently watching…</button>'}
+    <button data-m="fav">${item.favorite ? '♥&nbsp; Take off Favourites' : '♡&nbsp; Add to Favourites'}</button>
     <button data-m="watched">${item.in_watched ? '↩&nbsp; Move back to my list' : '✓&nbsp; Mark as watched'}</button>
     ${maybeAnimeOnTmdb(item) ? '<button data-m="use-mal">⇄&nbsp; Use MyAnimeList info</button>' : ''}
     <button data-m="refresh">↻&nbsp; Refresh info</button>
@@ -1669,6 +1720,9 @@ function openItemMenu(item, anchor, { inTitle = false, local = null } = {}) {
         upsert(await api('POST', `/api/items/${item.id}/refresh`));
         render(); refreshOpenTitle();
         toast('Info updated');
+      } else if (m === 'fav') {
+        const now = findItem(item.id);
+        await setFavourite(now, !now.favorite);
       } else if (m === 'watched') await toggleWatched(item.id);
       else if (m === 'where' || m === 'cw-on') openWhereAmI(findItem(item.id), { adding: m === 'cw-on' });
       else if (m === 'cw-off') await setWatching(findItem(item.id), false);
@@ -1789,10 +1843,18 @@ $('#tabbar')?.addEventListener('click', (e) => {
 }, true);
 
 function closeModal(wrap) {
-  if (!wrap || !wrap.isConnected) return;
+  if (!wrap || !wrap.isConnected || wrap.gone) return;
   if (wrap.beforeClose && !wrap.beforeClose()) return;       // (it asks first: unsaved changes)
   const had = wrap.contains(document.activeElement);
+  wrap.gone = true;
   wrap.remove();
+  if (!still() && !$('iframe, video', wrap)) {
+    // (seen leaving; it's closed already)
+    wrap.classList.add('going');
+    wrap.inert = true;
+    $('#modal-out').append(wrap);
+    setTimeout(() => wrap.remove(), 170);
+  }
   sfx('close');
   if (wrap.onClose) wrap.onClose();
   if (!$('#modal-root').children.length) document.body.classList.remove('noscroll');
@@ -1828,15 +1890,18 @@ function promptModal({ title, label = '', value = '', placeholder = '', ok = 'Sa
   });
 }
 
+// (what takes something away is held down for a moment, not clicked: nothing's deleted by accident)
 function confirmModal(title, text, ok = 'OK') {
+  const gone = /^(delete|remove|end|stop sharing|sign out)\b/i.test(ok);
   return new Promise((resolve) => {
     const wrap = openModal(`<div class="modal-pad"><h2>${esc(title)}</h2><p class="sub">${esc(text)}</p>
-      <div class="btns"><button class="btn btn-red" data-ok>${esc(ok)}</button><button class="btn btn-ghost" data-cancel>Cancel</button></div></div>`);
+      <div class="btns"><button class="btn ${gone ? '' : 'btn-red'}" data-ok ${gone ? `title="Keep it pressed" aria-label="${esc(ok)}"` : ''}>${gone ? `${ICON.trash} Hold to ${esc(ok[0].toLowerCase() + ok.slice(1))}` : esc(ok)}</button><button class="btn btn-ghost" data-cancel>Cancel</button></div></div>`);
     let done = false;
     wrap.onClose = () => { if (!done) { done = true; resolve(false); } };
-    $('[data-ok]', wrap).addEventListener('click', () => { done = true; resolve(true); closeModal(wrap); });
+    const yes = () => { if (done) return; done = true; resolve(true); setTimeout(() => closeModal(wrap), gone ? 120 : 0); };
+    if (gone) holdButton($('[data-ok]', wrap), yes); else $('[data-ok]', wrap).addEventListener('click', yes);
     $('[data-cancel]', wrap).addEventListener('click', () => closeModal(wrap));
-    $('[data-ok]', wrap).focus();
+    $(gone ? '[data-cancel]' : '[data-ok]', wrap).focus();
   });
 }
 
@@ -2241,9 +2306,11 @@ function drawFind(mode) {
   if (!body) return;
   if (!mode) {
     body.innerHTML = `<div class="find-start">
-      <a class="find-tile" href="#/find/top"><span class="find-icon">🏆</span><b>Top by year</b></a>
-      <a class="find-tile" href="#/find/search"><span class="find-icon">🔎</span><b>Search & browse</b></a>
-      <a class="find-tile mood" href="#/find/mood"><span class="find-icon">✨</span><b>I'm in the mood for…</b></a></div>`;
+      <a class="find-tile" href="#/find/top"><span class="find-icon"><svg viewBox="0 0 24 24"><path d="M18 4V2H6v2H2v4a5 5 0 0 0 4.6 5A6 6 0 0 0 11 16.9V19H7v2h10v-2h-4v-2.1a6 6 0 0 0 4.4-3.9A5 5 0 0 0 22 8V4zM4 8V6h2v4.8A3 3 0 0 1 4 8zm16 0a3 3 0 0 1-2 2.8V6h2z"/></svg></span><b>Top by year</b></a>
+      <a class="find-tile" href="#/find/search"><span class="find-icon">${ICON.search}</span><b>Search & browse</b></a>
+      <a class="find-tile mood" href="#/find/mood"><span class="find-icon"><svg viewBox="0 0 24 24"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2zM19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z"/></svg></span><b>I'm in the mood for…</b></a></div>
+      <div id="find-now"></div>`;
+    drawFindNow();
     return;
   }
   const a = body.contains(document.activeElement) && document.activeElement.matches('input') ? document.activeElement : null;
@@ -2256,6 +2323,27 @@ function drawFind(mode) {
   if (filter && genre) { filter.value = genre; filterGenres(genre); }
   const input = typing && (typing.genre ? filter : typing.name && body.querySelector(`input[name="${typing.name}"]`));
   if (input && !input.disabled) { input.focus({ preventScroll: true }); input.setSelectionRange(...typing.at); }
+}
+
+// Find's first page: what's popular this year, a row for each kind you have a key for.
+const NOW_KINDS = [['anime', 'anime', () => S.status.mal], ['tv', 'TV shows', () => S.status.tmdb], ['movie', 'movies', () => S.status.tmdb]];
+function drawFindNow() {
+  const box = $('#find-now');
+  if (!box) return;
+  const now = S.find.now = S.find.now || {};
+  const kinds = NOW_KINDS.filter(([, , on]) => on());
+  setHTML(box, kinds.map(([k, l]) => {
+    const got = now[k];
+    if (got && !got.length) return '';
+    return `<section class="row find-now-row"><div class="row-head"><h2><a href="#/find/top" data-now="${k}">Popular ${l} this year<span class="explore">Show more ›</span></a></h2></div>
+      <div class="row-track">${got ? got.slice(0, 20).map((r, i) => findCardHTML(r, `now-${k}`, i)).join('')
+    : '<div class="find-card skeleton"><div class="find-poster sk-poster"></div><div class="sk-lines"><i></i><i></i></div></div>'.repeat(8)}</div></section>`;
+  }).join(''));
+  kinds.filter(([k]) => now[k] === undefined).forEach(([k]) => {
+    now[k] = null;
+    api('GET', `/api/find/top?type=${k}&year=${THIS_YEAR}&order=popular`).then((r) => { now[k] = r.results || []; }).catch(() => { now[k] = []; setTimeout(() => { delete now[k]; }, 60000); })
+      .then(() => { if (findShowing('')) drawFindNow(); });
+  });
 }
 
 const segmented = (name, options, value) => `<div class="seg" data-seg="${name}">${options.map(([k, l]) => `<button class="${String(k) === String(value) ? 'on' : ''}" data-v="${esc(k)}">${esc(l)}</button>`).join('')}</div>`;
@@ -2274,6 +2362,7 @@ function findCardHTML(r, list, i, rank) {
 function findList(list) {
   const st = S.find;
   const j = st.mood.job || {};
+  if (list.startsWith('now-')) return st.now?.[list.slice(4)] || [];
   return { top: st.top.results, search: st.search.results, 'mood-like': j.like, 'mood-picks': j.picks, 'mood-list': j.from_list }[list] || [];
 }
 
@@ -2535,6 +2624,8 @@ async function findAdd(r) {
 
 $('#view').addEventListener('click', async (e) => {
   if (route().name !== 'find') return;
+  const nowKind = e.target.closest('[data-now]')?.dataset.now;
+  if (nowKind && S.find.top.type !== nowKind) { S.find.top.type = nowKind; S.find.top.results = null; }
   const segBtn = e.target.closest('[data-seg] button');
   if (segBtn) {
     const which = segBtn.closest('[data-seg]').dataset.seg;
@@ -3324,13 +3415,13 @@ function openTitle(id) {
   }).catch(() => {});
 }
 
-function refreshOpenTitle() {
+function refreshOpenTitle(whatever = false) {
   $$('#modal-root .overlay').forEach((wrap) => {
     if (!wrap.dataset.itemId) return;
     if (!findItem(wrap.dataset.itemId)) { closeModal(wrap); return; }
     if ($('.tm-trailer', wrap)) return;
     const sig = titleSig(findItem(wrap.dataset.itemId));
-    if (sig === wrap.dataset.sig) return;
+    if (sig === wrap.dataset.sig && !whatever) return;
     const scroll = wrap.scrollTop;
     drawTitle(wrap);
     wrap.scrollTop = scroll;
@@ -3340,7 +3431,7 @@ function refreshOpenTitle() {
 // Everything a title page shows: if none of it changed, the page isn't redrawn. (Not when it was
 // changed, nor your place in an episode: an episode playing saves that every few seconds, and the
 // page drawn again each time closes its menus and loses your place on it.)
-const TITLE_QUIET = new Set(['modified', 'fm', 'positions', 'last_played', 'opened_at', 'updated', 'watching']);
+const TITLE_QUIET = new Set(['favorite', 'modified', 'fm', 'positions', 'last_played', 'opened_at', 'updated', 'watching']);
 const titleSig = (item) => JSON.stringify([Object.keys(item).filter((k) => !TITLE_QUIET.has(k)).sort().map((k) => [k, item[k]]),
   (S.library.items || {})[item.id], S.collections.length, S.status.player, S.status.mpv]);
 
@@ -3411,8 +3502,8 @@ function drawTitle(wrap) {
           <button class="btn btn-grey" data-t="party" title="Host a watch party: watch in sync with someone else, each on your own computer">${ICON.people} Watch together</button>
           <button class="btn btn-grey" data-t="trailer">${ICON.play} ${item.trailer ? 'Trailer' : 'Find trailer'}</button>
           <button class="btn btn-grey" data-t="all-watched" title="${item.in_watched ? 'Put it back in your everyday rows' : `Mark the whole ${isSeries(item) ? 'show' : 'film'} as watched: it moves to the Watched page`}">${item.in_watched ? '↩ Back to my list' : `${ICON.check} Watched it all`}</button>
-          <button class="btn-round" data-t="menu" title="Collections & more">${ICON.plus}</button>
-          <button class="btn-round" data-t="remove" title="Remove from list">${ICON.trash}</button>
+          <button class="btn-round" data-t="fav" aria-label="Favourite" aria-pressed="${!!item.favorite}" title="${item.favorite ? 'One of your favourites - press to take it off' : 'Add to your favourites'}">${heartHTML(!!item.favorite)}</button>
+          <button class="btn-round" data-t="menu" title="Collections, remove from list and more" aria-label="More">${ICON.more}</button>
         </div>
       </div>
     </div>
@@ -4073,6 +4164,7 @@ async function titleClick(wrap, e) {
     else if (t === 'youtube') api('POST', '/api/open', { url: `https://www.youtube.com/watch?v=${item.trailer}` }).catch(fail);
     else if (t === 'menu') { e.stopPropagation(); openItemMenu(item, e.target.closest('[data-t]'), { inTitle: true, local: wrap.st.local }); }
     else if (t === 'remove') removeItem(item.id);
+    else if (t === 'fav') setFavourite(item, !item.favorite);
     else if (t === 'all-watched') toggleWatched(item.id);
     else if (t === 'list-it') {
       upsert(await api('PUT', `/api/items/${item.id}`, { listed: true }));
@@ -5854,12 +5946,13 @@ async function drawOnlineLinks(wrap) {
       <label class="ol-field"><span>Preferred site</span><select class="select" data-ol="preferred">
         <option value="">Automatic (Settings order)</option>
         ${d.sites.map((x) => `<option value="${esc(x.id)}" ${d.preferred === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
-      <button class="btn btn-grey btn-sm" data-ol="link-all" title="Match every ${isSeries(item) ? 'episode' : 'film'} on your site now, without watching - kept after the app closes">${linked ? '↻ Relink all' : '🔗 Link all'}</button>
+      ${lk.running && lk.total ? progressButton(lk.done / lk.total, `Linking ${lk.done} of ${lk.total}`)
+      : `<button class="btn btn-grey btn-sm" data-ol="link-all" title="Match every ${isSeries(item) ? 'episode' : 'film'} on your site now, without watching - kept after the app closes">${linked ? '↻ Relink all' : '🔗 Link all'}</button>`}
       ${linked ? `<label class="check-line"><input type="checkbox" data-ol="keep" ${d.keep ? 'checked' : ''}> Keep site connected</label>` : ''}
       <button class="btn btn-grey btn-sm" data-ol="pick" title="Open ${isSeries(item) ? 'an episode' : 'it'} in the built-in browser, play it there, and pick the right video - the app connects it and learns the site">🔎 Find it myself</button>
       ${simpleMode() && linked ? '<button class="btn btn-ghost btn-sm" data-t="clear-links" title="Forget the titles and episodes found on your sites">Delete connections</button>' : ''}
     </div>
-    <div class="muted small ol-status">${lk.running ? `<span class="spin-dot"></span> Linking on ${esc(lk.site)}: ${lk.done} of ${lk.total}…`
+    <div class="muted small ol-status">${lk.running ? `On ${esc(lk.site)}, in the background: you can close this.`
       : lk.error ? `Couldn't link on ${esc(lk.site)}: ${esc(lk.error)}`
         : linked ? `${linked} ${isSeries(item) ? `episode${linked === 1 ? '' : 's'}` : ''} linked${isSeries(item) ? '' : ''} - right-click an episode to see or change its link.` : ''}</div>
     ${titleChecks(d)}`;

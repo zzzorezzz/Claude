@@ -1319,8 +1319,7 @@ def catch_video(url, timeout=30, click=None):
         return None
     found, got = [], threading.Event()
     click = learned_click(url, click)
-    if click and click.get("quick"):
-        timeout = min(timeout, 15)
+    quick = bool(click and click.get("quick"))
     opts = {"adblock": True, "click": click, "clean": _clean()}
     skip = _skip()
 
@@ -1351,6 +1350,12 @@ def catch_video(url, timeout=30, click=None):
             while time.time() < deadline:
                 if stopped():
                     return None
+                if quick and no_such_button(opts, videos(), deadline - timeout):
+                    # (no Sub to press here: what this page plays by itself, then - without opening it again)
+                    quick, click = False, None
+                    opts["gave_up"] = opts["no_click"] = True
+                    if videos():
+                        got.set()
                 got.wait(0.5)
                 if got.is_set():
                     time.sleep(1.2)         # a moment more: the playlist listing every quality often comes right after
@@ -1369,6 +1374,8 @@ def catch_video(url, timeout=30, click=None):
                 # (a server or an episode asked for by name that was never there to press: not
                 # what played by itself instead - that would look like a switch that worked)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers_of(opts, url)}
+            if not found and opts.get("gave_up"):
+                return {"url": "", "headers": {}, "subs": [], "servers": servers_of(opts, url), "no_click": True, "gave_up": True}
             if not found:
                 servers = servers_of(opts, url)
                 return {"url": "", "headers": {}, "subs": [], "servers": servers} if servers else None
@@ -1379,9 +1386,17 @@ def catch_video(url, timeout=30, click=None):
             return {"url": best[0], "headers": best[1], "subs": list(opts.get("subs") or []), "videos": [f[0] for f in found],
                     "pictures": [p for p in opts.get("pictures") or [] if p not in {f[0] for f in found}],
                     "servers": servers_of(opts, url), "listed": list(opts.get("listed") or []), "where": opts.get("where"),
-                    "no_click": bool(opts.get("no_click")), "pressed": bool(opts.get("clicked_at"))}
+                    "no_click": bool(opts.get("no_click")), "gave_up": bool(opts.get("gave_up")), "pressed": bool(opts.get("clicked_at"))}
         finally:
             _close(win)
+
+
+def no_such_button(opts, found, since):
+    """The Sub switch looked for in passing isn't on this page: its script said so, a video came by
+    itself and nothing was pressed for 4 seconds after, or 15 seconds went by."""
+    if opts.get("clicked_at"):
+        return False
+    return bool(opts.get("no_click")) or time.time() > since + 15 or bool(found and time.time() - found[0][2] > 4)
 
 
 def waited_enough(click, opts, found, since):

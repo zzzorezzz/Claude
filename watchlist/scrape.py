@@ -3373,9 +3373,11 @@ class Scraper:
                 site_prefs["no_sub_switch"] = 0 if last.get("pressed") else int(site_prefs.get("no_sub_switch") or 0) + 1
                 self._save()
             if not got and switch and switch["id"] == "switch:sub":
-                # (pressing its Sub got nothing: the page as it plays by itself - Sub, on most sites)
+                # (pressing its Sub got nothing: the page as it plays by itself - Sub, on most sites -
+                # unless it was left to play by itself already, there being nothing to press)
                 switch = None
-                got = self._catch_stream(auto_url, None)
+                if not last.get("gave_up"):
+                    got = self._catch_stream(auto_url, None)
             auto_missed = not got and switch is None and auto_url == page_url
             listed = [] if got else getattr(self._here, "missed_servers", [])
             if got:

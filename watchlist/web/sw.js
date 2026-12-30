@@ -3,8 +3,8 @@
    opens quickly and can say when the PC isn't reachable. Nothing of yours is kept: never the
    app's answers (/api), posters or videos (what you download to the device is kept by the page
    itself, and plays from the kept player when the PC isn't there). */
-const SHELL = 'watch-anything-shell-v2';
-const FILES = ['/', '/index.html', '/app.js', '/phone.js', '/player.js', '/style.css', '/logo.png', '/favicon.png',
+const SHELL = 'watch-anything-shell-v3';
+const FILES = ['/', '/index.html', '/app.js', '/motion.js', '/phone.js', '/player.js', '/style.css', '/logo.png', '/favicon.png',
   '/manifest.webmanifest', '/icons/icon-180.png', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

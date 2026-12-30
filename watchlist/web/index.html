@@ -62,7 +62,8 @@
     </div>
   </header>
 
-  <main id="view"><div class="center boot-note"><div class="spinner"></div><p class="muted">Loading your list…</p></div></main>
+  <main id="view"><div class="boot" role="status" aria-label="Loading your list"><div class="boot-hero"><i></i><i></i><i></i><i></i></div>
+    <div class="boot-row"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div></main>
 
   <!-- On a phone: the sections, at the bottom, under your thumb. -->
   <nav id="tabbar" class="tabbar" aria-label="Sections">
@@ -75,9 +76,11 @@
   </nav>
 
   <div id="modal-root"></div>
+  <div id="modal-out" aria-hidden="true"></div>
   <div id="menu-root"></div>
   <div id="toasts" aria-live="polite"></div>
 
+  <script src="/motion.js"></script>
   <script src="/phone.js"></script>
   <script src="/player.js"></script>
   <script src="/app.js"></script>
